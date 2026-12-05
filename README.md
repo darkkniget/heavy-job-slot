@@ -272,11 +272,3 @@ Delivery once spawning starts differs by OS:
 ```bash
 python -m pytest -q tests -p no:cacheprovider
 ```
-
-## How it was built
-
-Ray Ting ([darkkniget](https://github.com/darkkniget)) designed and directed this tool for his own workstation, where
-several AI coding agents share one PC and kept crashing each other's test runs. AI coding agents (Claude Code, OpenAI
-Codex and Google Gemini) wrote and refactored the code under his direction. Every change went through independent AI
-review rounds and the full test suite on Windows and Linux. It is an early 0.x release: read "Known Limits" before you
-rely on it.
