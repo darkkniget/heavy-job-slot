@@ -2,6 +2,17 @@
 
 All notable changes to `heavy-job-slot` are documented in this file.
 
+## 0.4.2 (unreleased)
+
+### Changed
+- **Smaller source, same behavior:** The package source is about 22% shorter (3,526 to 2,744 lines in
+  `src/heavy_job_slot/`). Every command, flag, exit code, message, state-file format and public name is unchanged.
+
+### Tests
+- Added 26 regression tests that pin the 0.4.1 behavior the smaller source must keep: lock and unlock error
+  handling, atomic replace and directory sync order for state files and queue repair, drain and repair error
+  precedence, waiter order with odd clock values, low-memory messages, CLI help order and recovery commands.
+
 ## 0.4.1 (unreleased)
 
 ### Fixed

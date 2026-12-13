@@ -10,13 +10,15 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import TypeVar
 
 ENV_DIR = "HEAVY_SLOT_DIR"
 _IO_RETRY_ATTEMPTS = 20
 _READ_RETRY_DELAY = 0.02
 _WRITE_RETRY_DELAY = 0.05
+_T = TypeVar("_T")
 
 
 def default_dir() -> Path:
@@ -24,15 +26,13 @@ def default_dir() -> Path:
     override = os.environ.get(ENV_DIR, "").strip()
     if override:
         return Path(override)
-    if sys.platform == "win32":
-        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-        if local_app_data:
-            return Path(local_app_data) / "heavy-job-slot"
-        return Path.home() / "AppData" / "Local" / "heavy-job-slot"
-    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
-    if xdg_state:
-        return Path(xdg_state) / "heavy-job-slot"
-    return Path.home() / ".local" / "state" / "heavy-job-slot"
+    env_key, parts = (
+        ("LOCALAPPDATA", ("AppData", "Local"))
+        if sys.platform == "win32"
+        else ("XDG_STATE_HOME", (".local", "state"))
+    )
+    base = os.environ.get(env_key, "").strip()
+    return (Path(base) if base else Path.home().joinpath(*parts)) / "heavy-job-slot"
 
 
 def resolve_dir(directory: str | Path | None) -> Path:
@@ -42,65 +42,42 @@ def resolve_dir(directory: str | Path | None) -> Path:
 def quote_cli_arg(value: str) -> str:
     """Quote a CLI argument literally for the current OS shell (no ``$`` expansion)."""
     text = str(value)
-    if os.name == "nt":
-        escaped = text.replace("'", "''")
-        return f"'{escaped}'"
-    return shlex.quote(text)
-
-
-def is_non_default_dir(folder: Path) -> bool:
-    """Return True if ``folder`` differs from the current default state directory."""
-    try:
-        return folder.resolve() != default_dir().resolve()
-    except OSError:
-        return str(folder) != str(default_dir())
+    return "'" + text.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(text)
 
 
 def format_cli_command(subcommand: str, *args: str, folder: Path | None = None) -> str:
-    """Format a copy-pasteable ``heavy-slot`` recovery command with explicit ``--dir`` and literal quoting."""
-    parts = ["heavy-slot", subcommand]
-    target_folder = folder if folder is not None else default_dir()
+    """Format a copy-pasteable ``heavy-slot`` recovery command with explicit ``--dir``."""
+    target = folder if folder is not None else default_dir()
     try:
-        resolved = str(target_folder.resolve())
+        resolved = str(target.resolve())
     except OSError:
-        resolved = str(target_folder)
-    parts.extend(["--dir", quote_cli_arg(resolved)])
-    if args:
-        parts.append("--")
-        for arg in args:
-            parts.append(quote_cli_arg(arg))
-    return " ".join(parts)
+        resolved = str(target)
+    tail = ["--", *(quote_cli_arg(arg) for arg in args)] if args else []
+    return " ".join(["heavy-slot", subcommand, "--dir", quote_cli_arg(resolved), *tail])
 
 
-def _try_lock(fd: int) -> bool:
+def _flock(fd: int, lock: bool) -> bool:
+    """Acquire (non-blocking) or release the OS file lock on ``fd``."""
     os.lseek(fd, 0, os.SEEK_SET)
     if os.name == "nt":
         import msvcrt
 
         try:
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK if lock else msvcrt.LK_UNLCK, 1)
             return True
         except OSError:
+            if not lock:
+                raise
             return False
     import fcntl
 
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, (fcntl.LOCK_EX | fcntl.LOCK_NB) if lock else fcntl.LOCK_UN)
         return True
     except OSError:
+        if not lock:
+            raise
         return False
-
-
-def _unlock(fd: int) -> None:
-    os.lseek(fd, 0, os.SEEK_SET)
-    if os.name == "nt":
-        import msvcrt
-
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        return
-    import fcntl
-
-    fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
@@ -110,48 +87,48 @@ def file_mutex(path: Path, timeout: float) -> Iterator[None]:
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         deadline = time.monotonic() + max(0.0, float(timeout))
-        while not _try_lock(fd):
+        while not _flock(fd, lock=True):
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"could not lock {path} within {timeout} seconds")
             time.sleep(0.02)
         try:
             yield
         finally:
-            _unlock(fd)
+            _flock(fd, lock=False)
     finally:
         os.close(fd)
 
 
-def read_bytes_retry(
-    path: Path,
-    *,
-    max_bytes: int | None = None,
-    attempts: int = _IO_RETRY_ATTEMPTS,
-    delay: float = _READ_RETRY_DELAY,
-) -> bytes:
-    """Read raw bytes from ``path``, retrying transient Windows sharing violations."""
-    last_exc: PermissionError | None = None
-    for attempt in range(max(1, attempts)):
+def _retry_permission(action: Callable[[], _T], attempts: int, delay: float) -> _T:
+    """Retry transient Windows sharing-violation ``PermissionError`` failures."""
+    total = max(1, attempts)
+    for attempt in range(total):
         try:
-            with open(path, "rb") as handle:
-                return handle.read() if max_bytes is None else handle.read(max_bytes)
-        except PermissionError as exc:
-            last_exc = exc
-            if attempt + 1 >= attempts:
+            return action()
+        except PermissionError:
+            if attempt + 1 >= total:
                 raise
             time.sleep(delay)
-    assert last_exc is not None  # pragma: no cover
-    raise last_exc
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def read_bytes_retry(
+    path: Path, *, max_bytes: int | None = None,
+    attempts: int = _IO_RETRY_ATTEMPTS, delay: float = _READ_RETRY_DELAY,
+) -> bytes:
+    """Read raw bytes from ``path``, retrying transient Windows sharing violations."""
+    def _read() -> bytes:
+        with open(path, "rb") as handle:
+            return handle.read() if max_bytes is None else handle.read(max_bytes)
+    return _retry_permission(_read, attempts, delay)
 
 
 def parse_json_bytes(raw: bytes) -> dict:
-    """Decode and parse a UTF-8 JSON object from raw bytes; returns ``{"corrupt": True, ...}`` on error."""
+    """Decode and parse a UTF-8 JSON object; return ``{"corrupt": True, ...}`` on error."""
     try:
-        text = raw.decode("utf-8")
+        value = json.loads(raw.decode("utf-8"))
     except UnicodeDecodeError:
         return {"corrupt": True, "error": "invalid UTF-8"}
-    try:
-        value = json.loads(text)
     except ValueError:
         return {"corrupt": True, "error": "truncated or invalid JSON"}
     if not isinstance(value, dict):
@@ -162,31 +139,21 @@ def parse_json_bytes(raw: bytes) -> dict:
 def read_json(path: Path) -> dict | None:
     """Read a JSON object from ``path``; None if absent; ``{"corrupt": True, ...}`` on error."""
     try:
-        raw = read_bytes_retry(path)
+        return parse_json_bytes(read_bytes_retry(path))
     except FileNotFoundError:
         return None
     except OSError as exc:
         return {"corrupt": True, "error": str(exc)}
-    return parse_json_bytes(raw)
 
 
 def unlink_retry(
-    path: Path,
-    *,
-    attempts: int = _IO_RETRY_ATTEMPTS,
-    delay: float = _WRITE_RETRY_DELAY,
+    path: Path, *, attempts: int = _IO_RETRY_ATTEMPTS, delay: float = _WRITE_RETRY_DELAY
 ) -> None:
     """Remove ``path`` if present, retrying transient Windows sharing violations."""
-    for attempt in range(max(1, attempts)):
-        try:
-            path.unlink()
-            return
-        except FileNotFoundError:
-            return
-        except PermissionError:
-            if attempt + 1 >= attempts:
-                raise
-            time.sleep(delay)
+    try:
+        _retry_permission(path.unlink, attempts, delay)
+    except FileNotFoundError:
+        return
 
 
 def _fsync_parent_dir(directory: Path) -> None:
@@ -205,25 +172,32 @@ def _fsync_parent_dir(directory: Path) -> None:
         os.close(dir_fd)
 
 
-def write_json_atomic(path: Path, doc: dict) -> None:
-    """Durably write ``doc`` as UTF-8 JSON via temp file + fsync + atomic replace."""
+def write_bytes_atomic(
+    path: Path,
+    payload: bytes,
+    *,
+    sync_dir: Callable[[Path], None] | None = None,
+    replace_attempts: int = _IO_RETRY_ATTEMPTS,
+    include_thread: bool = True,
+) -> None:
+    """Durably write raw bytes via temp file + fsync + atomic replace + parent dir fsync."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+    parts = [path.name, str(os.getpid())]
+    if include_thread:
+        parts.append(str(threading.get_ident()))
+    parts.extend([uuid.uuid4().hex[:8], "tmp"])
+    tmp = path.with_name(".".join(parts))
+
+    def _replace_and_sync() -> None:
+        os.replace(tmp, path)
+        (_fsync_parent_dir if sync_dir is None else sync_dir)(path.parent)
+
     try:
         with open(tmp, "wb") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        for attempt in range(_IO_RETRY_ATTEMPTS):
-            try:
-                os.replace(tmp, path)
-                _fsync_parent_dir(path.parent)
-                return
-            except PermissionError:
-                if attempt + 1 >= _IO_RETRY_ATTEMPTS:
-                    raise
-                time.sleep(_WRITE_RETRY_DELAY)
+        _retry_permission(_replace_and_sync, replace_attempts, _WRITE_RETRY_DELAY)
     except BaseException:
         try:
             unlink_retry(tmp, attempts=3, delay=0.01)
@@ -232,8 +206,7 @@ def write_json_atomic(path: Path, doc: dict) -> None:
         raise
 
 
-def file_mtime(path: Path) -> float | None:
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return None
+def write_json_atomic(path: Path, doc: dict) -> None:
+    """Durably write ``doc`` as UTF-8 JSON via temp file + fsync + atomic replace."""
+    payload = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    write_bytes_atomic(path, payload)

@@ -12,31 +12,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from heavy_job_slot._platform import (
-    GIB,
-    HostBoot,
-    IdentityFn,
-    MemoryReader,
-    MemoryReading,
-    ProcInfo,
-    UnsupportedPlatformError,
-    ensure_supported_platform,
-    host_boot_identity,
-    is_earlier_boot,
-    judge_process,
-    normalize_memory_reading,
-    process_identity,
-    read_memory,
+    GIB, HostBoot, IdentityFn, MemoryReader, MemoryReading, ProcInfo, UnsupportedPlatformError,
+    _finite_float, ensure_supported_platform, host_boot_identity, is_earlier_boot,
+    judge_process, normalize_memory_reading, process_identity, read_memory,
     read_memory_diagnostic,
 )
 from heavy_job_slot._state import (
-    _fsync_parent_dir,
-    file_mutex,
-    format_cli_command,
-    parse_json_bytes,
-    read_bytes_retry,
-    read_json,
-    resolve_dir,
-    unlink_retry,
+    _fsync_parent_dir, file_mutex, format_cli_command, parse_json_bytes,
+    read_bytes_retry, read_json, resolve_dir, unlink_retry, write_bytes_atomic,
     write_json_atomic,
 )
 
@@ -79,7 +62,8 @@ EXIT_CANNOT_CHECK = 77
 
 MSG_BUSY = "The heavy-job slot is busy. Try again in a few minutes."
 MSG_NO_MEMORY_READING = (
-    "Cannot read available system memory. Do not start the heavy job; check host memory monitoring."
+    "Cannot read available system memory. "
+    "Do not start the heavy job; check host memory monitoring."
 )
 ASK_AGAIN = "You are in line. Ask again every 2 to 10 minutes."
 
@@ -87,7 +71,6 @@ ASK_AGAIN = "You are in line. Ask again every 2 to 10 minutes."
 @dataclass(frozen=True)
 class SlotConfig:
     """Configurable floors, seat limit, and TTL thresholds."""
-
     first_seat_min_free_bytes: int = DEFAULT_FIRST_SEAT_MIN_FREE_BYTES
     second_seat_min_free_bytes: int = DEFAULT_SECOND_SEAT_MIN_FREE_BYTES
     max_seats: int = DEFAULT_MAX_HOLDERS
@@ -99,7 +82,6 @@ class SlotConfig:
 @dataclass(frozen=True)
 class AcquireResult:
     """Result of an ``acquire()`` call."""
-
     code: int
     message: str
     lease_id: str | None = None
@@ -109,8 +91,7 @@ class AcquireResult:
 
 @dataclass(frozen=True)
 class ActionResult:
-    """Result of a ``release()``, ``drain()``, or ``resume()`` call."""
-
+    """Result of a ``release()``, ``drain()``, ``resume()``, or ``repair_queue()`` call."""
     code: int
     message: str
 
@@ -118,13 +99,16 @@ class ActionResult:
 @dataclass(frozen=True)
 class SeatEval:
     """Evaluated state for one seat record."""
-
     state: str  # "free" | "held" | "stale" | "corrupt"
     why: str
     warning: str | None = None
 
 
-# --------------------------------------------------------------------------- time & formatting helpers
+# --------------------------------------------------------------------------- time & formatting
+
+
+BootFn = Callable[[], HostBoot]
+MonoFn = Callable[[], float]
 
 
 def _now(now: datetime | None) -> datetime:
@@ -133,12 +117,10 @@ def _now(now: datetime | None) -> datetime:
     return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
 
 
-def _mono(now: datetime | None, mono_fn: Callable[[], float] | None) -> float | None:
+def _mono(now: datetime | None, mono_fn: MonoFn | None) -> float | None:
     if mono_fn is not None:
         return float(mono_fn())
-    if now is None:
-        return time.monotonic()
-    return None
+    return time.monotonic() if now is None else None
 
 
 def _parse_iso(value: object) -> datetime | None:
@@ -158,9 +140,7 @@ def _clock(value: object) -> str:
 
 def _age_minutes(record: object, when: datetime) -> int | None:
     acquired = _parse_iso(record.get("acquired_at")) if isinstance(record, dict) else None
-    if acquired is None:
-        return None
-    return max(0, int((when - acquired).total_seconds() // 60))
+    return None if acquired is None else max(0, int((when - acquired).total_seconds() // 60))
 
 
 def _who(record: dict) -> str:
@@ -172,13 +152,8 @@ def _busy_text(record: dict, extra: str = "") -> str:
     return f"The heavy-job slot is in use by {_who(record)} since {since}. {extra}{ASK_AGAIN}"
 
 
-def _fmt_gib(num_bytes: int) -> float:
-    return num_bytes / GIB
-
-
 def _fmt_below_gib(avail_bytes: int, floor_bytes: int) -> str:
-    free_gib = avail_bytes / GIB
-    floor_gib = floor_bytes / GIB
+    free_gib, floor_gib = avail_bytes / GIB, floor_bytes / GIB
     if f"{free_gib:.1f}" == f"{floor_gib:.1f}":
         return f"{free_gib:.6f} GiB ({avail_bytes} bytes)"
     return f"{free_gib:.1f} GiB"
@@ -208,9 +183,7 @@ def _gib_to_bytes(value: object, name: str) -> int:
 
 
 def _strict_int(value: object, name: str) -> int:
-    if isinstance(value, (bool, float)):
-        raise ValueError(f"{name} must be an integer")
-    if isinstance(value, int):
+    if isinstance(value, int) and not isinstance(value, bool):
         return value
     if isinstance(value, str):
         try:
@@ -220,120 +193,92 @@ def _strict_int(value: object, name: str) -> int:
     raise ValueError(f"{name} must be an integer")
 
 
-def _pos_int(value: object, name: str, *, max_value: int | None = None) -> int:
+def _parse_int(
+    value: object, name: str, *, low: int, high: int, low_err: str, high_err: str | None = None
+) -> int:
     num = _strict_int(value, name)
-    if num <= 0:
-        raise ValueError(f"{name} must be positive")
-    if max_value is not None and num > max_value:
-        raise ValueError(f"{name} must be at most {max_value}")
+    if num < low:
+        raise ValueError(f"{name} {low_err}")
+    if num > high:
+        raise ValueError(f"{name} {high_err or low_err}")
     return num
 
 
-def _parse_max_seats(value: object, name: str) -> int:
-    num = _strict_int(value, name)
-    if num not in (0, 1, 2):
-        raise ValueError(f"{name} must be 0, 1, or 2")
-    return num
-
-
-def load_config(folder: Path, override: SlotConfig | None = None) -> tuple[SlotConfig, str | None]:
-    """Load config with precedence: explicit ``override`` > env vars > ``heavy-slot.json`` > defaults.
-
-    Invalid or unreadable config fails closed by returning an error string.
-    """
-    if override is not None:
-        return override, None
-
-    first_bytes = DEFAULT_FIRST_SEAT_MIN_FREE_BYTES
-    second_bytes = DEFAULT_SECOND_SEAT_MIN_FREE_BYTES
-    max_seats = DEFAULT_MAX_HOLDERS
-    lock_ttl = DEFAULT_LOCK_TTL_MINUTES
-    waiter_ttl = DEFAULT_WAITER_TTL_MINUTES
-    launch_timeout = DEFAULT_LAUNCH_TIMEOUT_MINUTES
-
-    cfg_path = folder / CONFIG_NAME
-    doc = read_json(cfg_path)
-    if doc is not None:
-        if doc.get("corrupt"):
-            return (
-                SlotConfig(),
-                f"Config file {cfg_path} is unreadable or invalid ({doc.get('error')}); "
-                f"fix or remove {cfg_path} (failing closed).",
-            )
-        try:
-            if "first_seat_min_free_gib" in doc:
-                first_bytes = _gib_to_bytes(doc["first_seat_min_free_gib"], "first_seat_min_free_gib")
-            elif "min_free_gib" in doc:
-                first_bytes = _gib_to_bytes(doc["min_free_gib"], "min_free_gib")
-            if "second_seat_min_free_gib" in doc:
-                second_bytes = _gib_to_bytes(doc["second_seat_min_free_gib"], "second_seat_min_free_gib")
-            if "max_seats" in doc:
-                max_seats = _parse_max_seats(doc["max_seats"], "max_seats")
-            if "lock_ttl_minutes" in doc:
-                lock_ttl = _pos_int(doc["lock_ttl_minutes"], "lock_ttl_minutes", max_value=MAX_TTL_MINUTES)
-            if "waiter_ttl_minutes" in doc:
-                waiter_ttl = _pos_int(doc["waiter_ttl_minutes"], "waiter_ttl_minutes", max_value=MAX_TTL_MINUTES)
-            if "launch_timeout_minutes" in doc:
-                launch_timeout = _pos_int(
-                    doc["launch_timeout_minutes"], "launch_timeout_minutes", max_value=MAX_TTL_MINUTES
-                )
-        except ValueError as exc:
-            return SlotConfig(), f"Config file {cfg_path} is invalid ({exc}); fix or remove {cfg_path} (failing closed)."
-
-    try:
-        env_first = os.environ.get(ENV_MIN_FREE_GIB, "").strip()
-        if env_first:
-            first_bytes = _gib_to_bytes(env_first, ENV_MIN_FREE_GIB)
-        env_second = os.environ.get(ENV_SECOND_SEAT_MIN_FREE_GIB, "").strip()
-        if env_second:
-            second_bytes = _gib_to_bytes(env_second, ENV_SECOND_SEAT_MIN_FREE_GIB)
-        env_max = os.environ.get(ENV_MAX_SEATS, "").strip()
-        if env_max:
-            max_seats = _parse_max_seats(env_max, ENV_MAX_SEATS)
-        env_lock = os.environ.get(ENV_LOCK_TTL_MINUTES, "").strip()
-        if env_lock:
-            lock_ttl = _pos_int(env_lock, ENV_LOCK_TTL_MINUTES, max_value=MAX_TTL_MINUTES)
-        env_waiter = os.environ.get(ENV_WAITER_TTL_MINUTES, "").strip()
-        if env_waiter:
-            waiter_ttl = _pos_int(env_waiter, ENV_WAITER_TTL_MINUTES, max_value=MAX_TTL_MINUTES)
-        env_launch = os.environ.get(ENV_LAUNCH_TIMEOUT_MINUTES, "").strip()
-        if env_launch:
-            launch_timeout = _pos_int(env_launch, ENV_LAUNCH_TIMEOUT_MINUTES, max_value=MAX_TTL_MINUTES)
-    except ValueError as exc:
-        return (
-            SlotConfig(),
-            f"Invalid environment configuration ({exc}); fix or unset the environment variable (failing closed).",
-        )
-
-    return (
-        SlotConfig(
-            first_seat_min_free_bytes=first_bytes,
-            second_seat_min_free_bytes=second_bytes,
-            max_seats=max_seats,
-            lock_ttl_minutes=lock_ttl,
-            waiter_ttl_minutes=waiter_ttl,
-            launch_timeout_minutes=launch_timeout,
-        ),
-        None,
+def _ttl_int(value: object, name: str) -> int:
+    return _parse_int(
+        value, name, low=1, high=MAX_TTL_MINUTES,
+        low_err="must be positive", high_err=f"must be at most {MAX_TTL_MINUTES}",
     )
 
 
-def read_max(directory: str | Path | None = None, *, default_max: int = DEFAULT_MAX_HOLDERS) -> tuple[int, str]:
-    """Return ``(0 | 1 | 2, plain-English why)`` from ``heavy-slot.max``.
+_CONFIG_SPEC: tuple[tuple[str, tuple[str, ...], str, Callable[[object, str], int]], ...] = (
+    ("first_seat_min_free_bytes", ("first_seat_min_free_gib", "min_free_gib"),
+     ENV_MIN_FREE_GIB, _gib_to_bytes),
+    ("second_seat_min_free_bytes", ("second_seat_min_free_gib",),
+     ENV_SECOND_SEAT_MIN_FREE_GIB, _gib_to_bytes),
+    ("max_seats", ("max_seats",), ENV_MAX_SEATS,
+     lambda val, name: _parse_int(val, name, low=0, high=2, low_err="must be 0, 1, or 2")),
+    ("lock_ttl_minutes", ("lock_ttl_minutes",), ENV_LOCK_TTL_MINUTES, _ttl_int),
+    ("waiter_ttl_minutes", ("waiter_ttl_minutes",), ENV_WAITER_TTL_MINUTES, _ttl_int),
+    ("launch_timeout_minutes", ("launch_timeout_minutes",), ENV_LAUNCH_TIMEOUT_MINUTES, _ttl_int),
+)
 
-    Missing file -> ``default_max``.
-    Unreadable existing file or unexpected content -> fails CLOSED to ``1`` (never open to ``2``).
-    ``0`` means draining (no new admissions).
-    """
+
+def load_config(folder: Path, override: SlotConfig | None = None) -> tuple[SlotConfig, str | None]:
+    """Load config (``override`` > env > ``heavy-slot.json`` > defaults); fail closed on error."""
+    if override is not None:
+        return override, None
+    values = dict(vars(SlotConfig()))
+    cfg_path = folder / CONFIG_NAME
+    doc = read_json(cfg_path)
+    if doc is not None:
+        cfg_err: str | None = None
+        if doc.get("corrupt"):
+            cfg_err = f"is unreadable or invalid ({doc.get('error')})"
+        else:
+            try:
+                for attr, doc_keys, _env_key, parser in _CONFIG_SPEC:
+                    for key in doc_keys:
+                        if key in doc:
+                            values[attr] = parser(doc[key], key)
+                            break
+            except ValueError as exc:
+                cfg_err = f"is invalid ({exc})"
+        if cfg_err is not None:
+            return (
+                SlotConfig(),
+                f"Config file {cfg_path} {cfg_err}; fix or remove {cfg_path} (failing closed).",
+            )
+    try:
+        for attr, _doc_keys, env_key, parser in _CONFIG_SPEC:
+            raw = os.environ.get(env_key, "").strip()
+            if raw:
+                values[attr] = parser(raw, env_key)
+    except ValueError as exc:
+        return (
+            SlotConfig(),
+            f"Invalid environment configuration ({exc}); "
+            "fix or unset the environment variable (failing closed).",
+        )
+    return SlotConfig(**values), None
+
+
+def read_max(
+    directory: str | Path | None = None, *, default_max: int = DEFAULT_MAX_HOLDERS
+) -> tuple[int, str]:
+    """Return ``(0 | 1 | 2, why)`` from ``heavy-slot.max``; unreadable/invalid fails closed to 1."""
     path = resolve_dir(directory) / MAX_NAME
     try:
         raw = read_bytes_retry(path, max_bytes=64)
     except FileNotFoundError:
-        return default_max, "the default" if default_max == DEFAULT_MAX_HOLDERS else f"configured default ({default_max})"
+        why = "the default" if default_max == DEFAULT_MAX_HOLDERS else (
+            f"configured default ({default_max})"
+        )
+        return default_max, why
     except OSError:
         return 1, "heavy-slot.max could not be read; failing closed to 1 seat"
     try:
-        text = raw.decode("utf-16") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else raw.decode("utf-8-sig")
+        text = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
     except UnicodeDecodeError:
         return 1, "heavy-slot.max contains invalid text; failing closed to 1 seat"
     value = text.strip().strip("\x00").strip()
@@ -343,64 +288,58 @@ def read_max(directory: str | Path | None = None, *, default_max: int = DEFAULT_
         return int(value), f"heavy-slot.max says {value}"
     shown = "".join(ch for ch in value if ch.isprintable())[:20]
     return 1, (
-        f"heavy-slot.max says '{shown}', which is not 0, 1, or 2, so only one heavy job at a time is allowed "
-        "(failing closed)"
+        f"heavy-slot.max says '{shown}', which is not 0, 1, or 2, "
+        "so only one heavy job at a time is allowed (failing closed)"
     )
 
 
-def _validate_drain_doc(doc: dict) -> tuple[bool, str]:
-    """Validate that a drain marker matches the exact schema written by ``drain()``."""
-    expected_keys = {"version", "draining", "reason", "since"}
-    if set(doc.keys()) != expected_keys:
-        return False, "unexpected or missing fields"
-    version = doc.get("version")
-    if type(version) is not int or version != 2:
-        return False, "invalid 'version'"
-    if doc.get("draining") is not True:
-        return False, "'draining' must be true"
-    if not isinstance(doc.get("reason"), str):
-        return False, "invalid 'reason'"
-    if _parse_iso(doc.get("since")) is None:
-        return False, "invalid 'since'"
-    return True, ""
+def _is_nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_pos_int(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+
+def _is_finite_num(value: object) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and _finite_float(value) is not None
+    )
 
 
 def read_drain(directory: str | Path | None = None) -> dict:
-    """Read the persistent drain marker; any existing malformed/unreadable marker fails closed as draining."""
+    """Read the persistent drain marker; any malformed/unreadable marker fails closed."""
     folder = resolve_dir(directory)
-    path = folder / DRAIN_NAME
-    doc = read_json(path)
+    doc = read_json(folder / DRAIN_NAME)
     if doc is None:
         return {"active": False, "reason": "", "since": None, "corrupt": False}
-    resume_cmd = format_cli_command("resume", folder=folder)
+    err: str | None = None
     if doc.get("corrupt"):
-        return {
-            "active": True,
-            "reason": f"drain marker is malformed ({doc.get('error')}); failing closed — run `{resume_cmd}` to clear",
-            "since": None,
-            "corrupt": True,
-        }
-    ok, err = _validate_drain_doc(doc)
-    if not ok:
-        return {
-            "active": True,
-            "reason": f"drain marker is malformed ({err}); failing closed — run `{resume_cmd}` to clear",
-            "since": None,
-            "corrupt": True,
-        }
-    return {
-        "active": True,
-        "reason": doc["reason"],
-        "since": doc["since"],
-        "corrupt": False,
-    }
+        err = str(doc.get("error"))
+    elif set(doc.keys()) != {"version", "draining", "reason", "since"}:
+        err = "unexpected or missing fields"
+    elif type(doc.get("version")) is not int or doc.get("version") != 2:
+        err = "invalid 'version'"
+    elif doc.get("draining") is not True:
+        err = "'draining' must be true"
+    elif not isinstance(doc.get("reason"), str):
+        err = "invalid 'reason'"
+    elif _parse_iso(doc.get("since")) is None:
+        err = "invalid 'since'"
+    if err is not None:
+        resume_cmd = format_cli_command("resume", folder=folder)
+        reason = f"drain marker is malformed ({err}); failing closed — run `{resume_cmd}` to clear"
+        return {"active": True, "reason": reason, "since": None, "corrupt": True}
+    return {"active": True, "reason": doc["reason"], "since": doc["since"], "corrupt": False}
 
 
 # --------------------------------------------------------------------------- seat schema & state
 
 
 def read_slot(directory: str | Path | None = None) -> dict | None:
-    """Seat 1's raw record; None when seat 1 is free; ``{"corrupt": True, ...}`` when unreadable."""
+    """Seat 1's raw record; None when free; ``{"corrupt": True, ...}`` when unreadable."""
     return read_json(resolve_dir(directory) / LOCK_NAME)
 
 
@@ -416,63 +355,40 @@ def validate_seat_record(record: object) -> tuple[bool, str]:
         return False, "seat record is not a JSON object"
     if record.get("corrupt"):
         return False, str(record.get("error") or "corrupt seat file")
-    agent = record.get("agent")
-    if not isinstance(agent, str) or not agent.strip():
-        return False, "missing or invalid 'agent'"
-    job = record.get("job")
-    if not isinstance(job, str) or not job.strip():
-        return False, "missing or invalid 'job'"
-    lease_id = record.get("lease_id")
-    if not isinstance(lease_id, str) or not lease_id.strip():
-        return False, "missing or invalid 'lease_id'"
-    if _parse_iso(record.get("acquired_at")) is None:
-        return False, "missing or invalid 'acquired_at'"
-    if _parse_iso(record.get("expires_at")) is None:
-        return False, "missing or invalid 'expires_at'"
-    for pid_key in ("pid", "child_pid"):
-        val = record.get(pid_key)
-        if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val <= 0):
-            return False, f"invalid '{pid_key}'"
-    for num_key in ("pid_started", "child_pid_started", "boot_time", "uptime_seconds", "acquired_mono"):
-        val = record.get(num_key)
-        if val is not None:
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or _finite_float(val) is None:
-                return False, f"invalid '{num_key}'"
-    for tick_key in ("pid_start_ticks", "child_pid_start_ticks"):
-        val = record.get(tick_key)
-        if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
-            return False, f"invalid '{tick_key}'"
-    launching = record.get("launching", False)
-    if not isinstance(launching, bool):
-        return False, "invalid 'launching'"
-    consumed_id = record.get("consumed_waiter_id")
-    if consumed_id is not None and (not isinstance(consumed_id, str) or not consumed_id.strip()):
-        return False, "invalid 'consumed_waiter_id'"
-    consumed_seq = record.get("consumed_waiter_seq")
-    if consumed_seq is not None and (isinstance(consumed_seq, bool) or not isinstance(consumed_seq, int) or consumed_seq <= 0):
-        return False, "invalid 'consumed_waiter_seq'"
-    consumed_since = record.get("consumed_waiter_since")
-    if consumed_since is not None and _parse_iso(consumed_since) is None:
-        return False, "invalid 'consumed_waiter_since'"
+    checks: tuple[tuple[tuple[str, ...], Callable[[object], bool], bool], ...] = (
+        (("agent", "job", "lease_id"), _is_nonempty_str, True),
+        (("acquired_at", "expires_at"), lambda val: _parse_iso(val) is not None, True),
+        (("pid", "child_pid"), _is_pos_int, False),
+        (("pid_started", "child_pid_started", "boot_time", "uptime_seconds", "acquired_mono"),
+         _is_finite_num, False),
+        (("pid_start_ticks", "child_pid_start_ticks"),
+         lambda val: not isinstance(val, bool) and isinstance(val, int) and val >= 0, False),
+        (("launching",), lambda val: isinstance(val, bool), False),
+        (("consumed_waiter_id",), _is_nonempty_str, False),
+        (("consumed_waiter_seq",), _is_pos_int, False),
+        (("consumed_waiter_since",), lambda val: _parse_iso(val) is not None, False),
+    )
+    for keys, pred, required in checks:
+        for key in keys:
+            if key == "launching":
+                if not isinstance(record.get("launching", False), bool):
+                    return False, "invalid 'launching'"
+                continue
+            val = record.get(key)
+            if (required or val is not None) and not pred(val):
+                return False, f"{'missing or ' if required else ''}invalid '{key}'"
     return True, ""
 
 
 def _is_launch_timeout_exceeded(
-    record: dict,
-    when: datetime,
-    mono_now: float | None,
-    launch_timeout_minutes: int,
+    record: dict, when: datetime, mono_now: float | None, launch_timeout_minutes: int
 ) -> bool:
-    """Evaluate whether a launch reservation has exceeded the launch warning threshold.
-
-    Prefers the boot-scoped monotonic clock sampled inside the mutex so wall-clock jumps
-    cannot trigger false warnings or cause acquire/drain/status to disagree.
-    """
+    """Check launch warning threshold, preferring the in-lock monotonic clock over wall time."""
     acquired_mono = _finite_float(record.get("acquired_mono"))
     if mono_now is not None and acquired_mono is not None:
-        if mono_now < acquired_mono:
-            return False
-        return (mono_now - acquired_mono) >= float(launch_timeout_minutes) * 60.0
+        return mono_now >= acquired_mono and (
+            (mono_now - acquired_mono) >= float(launch_timeout_minutes) * 60.0
+        )
     acquired = _parse_iso(record.get("acquired_at"))
     return acquired is not None and when >= acquired + timedelta(minutes=launch_timeout_minutes)
 
@@ -488,19 +404,10 @@ def slot_state(
     mono_now: float | None = None,
     folder: Path | None = None,
 ) -> SeatEval:
-    """Evaluate one seat record into ``free | held | stale | corrupt``.
+    """Evaluate one seat into ``free | held | stale | corrupt``.
 
-    Rules:
-    - Corrupt / schema-invalid records fail closed as ``corrupt`` (never silently overwritten).
-    - A host reboot positively invalidates any seat from an earlier boot (``stale``).
-    - Process-backed leases stay ``held`` as long as ANY recorded process (wrapper or child)
-      is ``live`` or ``unknown`` — even past 90 minutes (which becomes a diagnostic warning).
-    - An orphaned launch reservation (wrapper gone before recording child PID) NEVER frees on a
-      timeout alone because the child process cannot be proven gone; it stays ``held`` until a
-      positive host reboot or manual lease-based release. Crossing ``launch_timeout_minutes``
-      escalates the warning with the exact lease-based recovery command.
-    - Only positively ``gone`` processes (or a rebooted host) make a process-backed seat ``stale``.
-    - Timer-only leases (no PID recorded) expire at ``expires_at`` (or on reboot).
+    Live/unknown process-backed seats and orphaned launch reservations stay ``held`` until
+    positive process exit, host reboot, or manual lease-based release.
     """
     if record is None:
         return SeatEval("free", "No heavy job is running.")
@@ -511,96 +418,91 @@ def slot_state(
             f"The seat file is unreadable or schema-invalid ({schema_err}). "
             "Confirm the job has stopped before manually inspecting or repairing the seat file.",
         )
-
     rebooted, reboot_why = is_earlier_boot(record, boot)
     if rebooted:
         return SeatEval("stale", f"The seat is from an earlier boot ({reboot_why}).")
 
-    holder = record["agent"].strip()
-    job = record["job"].strip()
-    since = _clock(record.get("acquired_at"))
+    holder, job = record["agent"].strip(), record["job"].strip()
+    base_held = f"In use by {holder} ({job}) since {_clock(record.get('acquired_at'))}"
     expires = _parse_iso(record.get("expires_at"))
     assert expires is not None  # guaranteed by validate_seat_record
-    rec_boot_id = record.get("boot_id") if isinstance(record.get("boot_id"), str) and record.get("boot_id") else None
+    raw_bid = record.get("boot_id")
+    rec_boot_id = raw_bid if isinstance(raw_bid, str) and raw_bid else None
 
-    tracked: list[tuple[str, int, object, object]] = []
-    if record.get("pid") is not None:
-        tracked.append(("wrapper", record["pid"], record.get("pid_started"), record.get("pid_start_ticks")))
-    if record.get("child_pid") is not None:
-        tracked.append(("child", record["child_pid"], record.get("child_pid_started"), record.get("child_pid_start_ticks")))
-
+    tracked = [
+        (record[key], record.get(f"{key}_started"), record.get(f"{key}_start_ticks"))
+        for key in ("pid", "child_pid")
+        if record.get(key) is not None
+    ]
     if tracked:
         verdicts = [
             judge_process(pid, started, identity_fn, start_ticks=ticks, boot_id=rec_boot_id)
-            for _role, pid, started, ticks in tracked
+            for pid, started, ticks in tracked
         ]
-        # Ambiguous crash between spawning child and publishing child_pid:
-        # never free on a timeout alone because the unrecorded child may still be running.
-        if record.get("launching") is True and record.get("child_pid") is None:
-            if all(v == "gone" for v, _ in verdicts):
-                recovery_cmd = format_cli_command("release", holder, str(record["lease_id"]).strip(), folder=folder)
-                launch_exceeded = _is_launch_timeout_exceeded(record, now, mono_now, launch_timeout_minutes)
-                if launch_exceeded:
-                    return SeatEval(
-                        "held",
-                        f"In use by {holder} ({job}) since {since} "
-                        f"(launcher exited during startup; child state unverified past {launch_timeout_minutes}-minute "
-                        "launch warning threshold).",
-                        warning=(
-                            f"Orphaned launch reservation for {holder} ({job}) has exceeded the "
-                            f"{launch_timeout_minutes}-minute launch warning threshold and its child process cannot "
-                            "be proven gone; seat remains held until host reboot or manual recovery after confirming "
-                            f"the job is no longer running: `{recovery_cmd}`."
-                        ),
-                    )
-                return SeatEval(
-                    "held",
-                    f"In use by {holder} ({job}) since {since} "
-                    "(launcher exited during startup; child state unverified).",
-                    warning=(
-                        f"Launcher for {holder} ({job}) exited before recording the child PID; "
-                        "seat remains held until host reboot or manual recovery after confirming the job "
-                        f"is no longer running: `{recovery_cmd}`."
-                    ),
+        unattached = record.get("launching") is True and record.get("child_pid") is None
+        thresh = f"{launch_timeout_minutes}-minute launch warning threshold"
+        hold_tail = "seat remains held until host reboot or manual recovery"
+        if unattached and all(verdict == "gone" for verdict, _ in verdicts):
+            # Ambiguous crash between spawn and publishing child_pid: never free on timeout alone.
+            cmd = format_cli_command(
+                "release", holder, str(record["lease_id"]).strip(), folder=folder
+            )
+            confirm = f"{hold_tail} after confirming the job is no longer running: `{cmd}`."
+            if _is_launch_timeout_exceeded(record, now, mono_now, launch_timeout_minutes):
+                why = (
+                    f"{base_held} (launcher exited during startup; "
+                    f"child state unverified past {thresh})."
                 )
+                warn = (
+                    f"Orphaned launch reservation for {holder} ({job}) has exceeded the {thresh} "
+                    f"and its child process cannot be proven gone; {confirm}"
+                )
+            else:
+                why = f"{base_held} (launcher exited during startup; child state unverified)."
+                warn = (
+                    f"Launcher for {holder} ({job}) exited before recording the child PID; "
+                    f"{confirm}"
+                )
+            return SeatEval("held", why, warn)
 
-        if any(v == "live" for v, _ in verdicts):
-            warning: str | None = None
+        if any(verdict == "live" for verdict, _ in verdicts):
+            warn = None
             if now >= expires:
-                age = _age_minutes(record, now)
-                warning = (
-                    f"{holder} ({job}) has held this seat for {age} minutes "
+                warn = (
+                    f"{holder} ({job}) has held this seat for {_age_minutes(record, now)} minutes "
                     f"(over the {lock_ttl_minutes}-minute diagnostic threshold), "
                     "but its process is still alive; seat remains reserved."
                 )
-            return SeatEval("held", f"In use by {holder} ({job}) since {since}.", warning=warning)
+            return SeatEval("held", f"{base_held}.", warning=warn)
 
-        unknowns = [why for v, why in verdicts if v == "unknown"]
+        unknowns = [why for verdict, why in verdicts if verdict == "unknown"]
         if unknowns:
-            if (
-                record.get("launching") is True
-                and record.get("child_pid") is None
-                and _is_launch_timeout_exceeded(record, now, mono_now, launch_timeout_minutes)
+            if unattached and _is_launch_timeout_exceeded(
+                record, now, mono_now, launch_timeout_minutes
             ):
-                recovery_cmd = format_cli_command("release", holder, str(record["lease_id"]).strip(), folder=folder)
+                cmd = format_cli_command(
+                    "release", holder, str(record["lease_id"]).strip(), folder=folder
+                )
                 return SeatEval(
                     "held",
-                    f"In use by {holder} ({job}) since {since} "
-                    f"(launcher identity unverified past {launch_timeout_minutes}-minute launch warning threshold).",
+                    f"{base_held} (launcher identity unverified past {thresh}).",
                     warning=(
-                        f"Cannot verify liveness for launch reservation of {holder} ({job}) past the "
-                        f"{launch_timeout_minutes}-minute launch warning threshold ({'; '.join(unknowns)}); "
-                        "seat remains held until host reboot or manual recovery. "
-                        f"Run `{recovery_cmd}` only after you have checked yourself that the wrapper and the job "
-                        "are both stopped."
+                        f"Cannot verify liveness for launch reservation of {holder} ({job}) past "
+                        f"the {thresh} ({'; '.join(unknowns)}); {hold_tail}. Run `{cmd}` only "
+                        "after you have checked yourself that the wrapper and the job are both "
+                        "stopped."
                     ),
                 )
-            age_note = f" and is past the {lock_ttl_minutes}-minute threshold" if now >= expires else ""
-            warning = (
-                f"Cannot verify liveness for {holder} ({job}){age_note} ({'; '.join(unknowns)}); "
-                "seat remains reserved."
+            age_note = (
+                f" and is past the {lock_ttl_minutes}-minute threshold" if now >= expires else ""
             )
-            return SeatEval("held", f"In use by {holder} ({job}) since {since}.", warning=warning)
+            return SeatEval(
+                "held", f"{base_held}.",
+                warning=(
+                    f"Cannot verify liveness for {holder} ({job}){age_note} "
+                    f"({'; '.join(unknowns)}); seat remains reserved."
+                ),
+            )
 
         reasons = "; ".join(why for _, why in verdicts)
         return SeatEval("stale", f"The job that held the seat has ended ({reasons}).")
@@ -608,209 +510,136 @@ def slot_state(
     # Timer-only lease (no PID recorded)
     if now >= expires:
         return SeatEval("stale", f"The timer-only lease expired after {lock_ttl_minutes} minutes.")
-    return SeatEval("held", f"In use by {holder} ({job}) since {since}.")
-
-
-def _seat_key(record: dict | None) -> str:
-    if not isinstance(record, dict) or record.get("corrupt"):
-        return ""
-    agent = record.get("agent")
-    return agent.strip().casefold() if isinstance(agent, str) else ""
+    return SeatEval("held", f"{base_held}.")
 
 
 def _seat_views(
-    folder: Path,
-    when: datetime,
-    identity_fn: IdentityFn,
-    boot: HostBoot | None,
-    lock_ttl_minutes: int,
-    *,
-    launch_timeout_minutes: int = DEFAULT_LAUNCH_TIMEOUT_MINUTES,
-    mono_now: float | None = None,
+    folder: Path, when: datetime, cfg: SlotConfig,
+    identity_fn: IdentityFn, boot: HostBoot | None, mono_now: float | None,
 ) -> list[dict]:
     views = []
     for number, name in enumerate(SEAT_NAMES, start=1):
         path = folder / name
-        record = read_json(path)
+        rec = read_json(path)
         ev = slot_state(
-            record,
-            when,
-            identity_fn=identity_fn,
-            boot=boot,
-            lock_ttl_minutes=lock_ttl_minutes,
-            launch_timeout_minutes=launch_timeout_minutes,
-            mono_now=mono_now,
-            folder=folder,
+            rec, when, identity_fn=identity_fn, boot=boot, lock_ttl_minutes=cfg.lock_ttl_minutes,
+            launch_timeout_minutes=cfg.launch_timeout_minutes, mono_now=mono_now, folder=folder,
         )
-        views.append(
-            {
-                "seat": number,
-                "path": path,
-                "record": record,
-                "state": ev.state,
-                "why": ev.why,
-                "warning": ev.warning,
-                "key": _seat_key(record) if ev.state != "corrupt" else "",
-            }
-        )
+        agent = rec.get("agent") if isinstance(rec, dict) and ev.state != "corrupt" else None
+        views.append({
+            "seat": number, "path": path, "record": rec, "state": ev.state,
+            "why": ev.why, "warning": ev.warning,
+            "key": agent.strip().casefold() if isinstance(agent, str) else "",
+        })
     return views
 
 
 # --------------------------------------------------------------------------- fair queue
 
 
-def _finite_float(value: object) -> float | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        num = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return num if math.isfinite(num) else None
-
-
 def _bounded_nonneg_float(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if not _is_finite_num(value):
         return None
-    num = _finite_float(value)
-    if num is None or num < 0.0 or num > MAX_MONO_SECONDS:
-        return None
-    return num
+    num = float(value)  # type: ignore[arg-type]
+    return num if 0.0 <= num <= MAX_MONO_SECONDS else None
+
+
+def _is_bounded_seq(value: object) -> bool:
+    return type(value) is int and 0 < value <= MAX_SEQ
+
+
+def _waiter_sort_key(row: dict) -> tuple[int, str]:
+    return int(row["seq"]), str(row.get("since") or "")
 
 
 def _validate_waiters_doc(doc: dict) -> tuple[dict[str, dict], int, str | None]:
-    """Strictly validate a parsed ``heavy-slot.waiters.json`` object before any reboot discard or rewrite."""
-    if not isinstance(doc, dict):
-        return {}, 1, f"Waiters file {WAITERS_NAME} is schema-invalid (root must be an object)."
-    if doc.get("corrupt"):
-        return {}, 1, f"Waiters file {WAITERS_NAME} is unreadable or invalid ({doc.get('error')})."
+    """Strictly validate ``heavy-slot.waiters.json`` before any reboot discard or rewrite."""
+    def _bad(msg: str) -> tuple[dict[str, dict], int, str]:
+        return {}, 1, f"Waiters file {WAITERS_NAME} {msg}"
 
-    if "version" in doc:
-        ver = doc.get("version")
-        if type(ver) is not int or ver != 2:
-            return {}, 1, f"Waiters file {WAITERS_NAME} is schema-invalid (invalid 'version')."
-    if "boot_id" in doc and doc["boot_id"] is not None:
-        if not isinstance(doc["boot_id"], str) or not doc["boot_id"].strip():
-            return {}, 1, f"Waiters file {WAITERS_NAME} is schema-invalid (invalid 'boot_id')."
-    if "boot_time" in doc and doc["boot_time"] is not None:
-        if isinstance(doc["boot_time"], bool) or not isinstance(doc["boot_time"], (int, float)) or _finite_float(doc["boot_time"]) is None:
-            return {}, 1, f"Waiters file {WAITERS_NAME} is schema-invalid (invalid 'boot_time')."
-    if "uptime_seconds" in doc and doc["uptime_seconds"] is not None:
-        if _bounded_nonneg_float(doc["uptime_seconds"]) is None:
-            return {}, 1, f"Waiters file {WAITERS_NAME} is schema-invalid (invalid 'uptime_seconds')."
+    def _bad_entry(who: object, detail: str) -> tuple[dict[str, dict], int, str]:
+        return _bad(f"has a malformed entry for '{who}' ({detail}).")
+
+    if not isinstance(doc, dict):
+        return _bad("is schema-invalid (root must be an object).")
+    if doc.get("corrupt"):
+        return _bad(f"is unreadable or invalid ({doc.get('error')}).")
+    if "version" in doc and (type(doc.get("version")) is not int or doc.get("version") != 2):
+        return _bad("is schema-invalid (invalid 'version').")
+    for field, check in (
+        ("boot_id", _is_nonempty_str),
+        ("boot_time", _is_finite_num),
+        ("uptime_seconds", lambda val: _bounded_nonneg_float(val) is not None),
+    ):
+        if field in doc and doc[field] is not None and not check(doc[field]):
+            return _bad(f"is schema-invalid (invalid '{field}').")
 
     rows = doc.get("waiters")
     if not isinstance(rows, dict):
-        return {}, 1, f"Waiters file {WAITERS_NAME} is schema-invalid ('waiters' must be an object)."
-
+        return _bad("is schema-invalid ('waiters' must be an object).")
     stored_next = doc.get("next_seq")
-    if type(stored_next) is not int or stored_next <= 0 or stored_next > MAX_SEQ:
-        return {}, 1, f"Waiters file {WAITERS_NAME} is schema-invalid ('next_seq' must be a bounded positive integer)."
+    if not _is_bounded_seq(stored_next):
+        return _bad("is schema-invalid ('next_seq' must be a bounded positive integer).")
 
     validated: dict[str, dict] = {}
     seen_seqs: set[int] = set()
-    seen_agents: set[str] = set()
     max_seen_seq = 0
-
     for raw_key, row in rows.items():
         if not isinstance(row, dict):
-            return {}, 1, f"Waiters file {WAITERS_NAME} has a malformed entry for '{raw_key}' (not an object)."
+            return _bad_entry(raw_key, "not an object")
         agent = row.get("agent")
-        if not isinstance(agent, str) or not agent.strip():
-            return {}, 1, f"Waiters file {WAITERS_NAME} has a malformed entry for '{raw_key}' (invalid 'agent')."
-        seen = _parse_iso(row.get("last_seen"))
-        since = _parse_iso(row.get("since"))
-        if seen is None or since is None:
-            return {}, 1, f"Waiters file {WAITERS_NAME} has a malformed entry for '{agent.strip()}' (invalid timestamps)."
+        if not _is_nonempty_str(agent):
+            return _bad_entry(raw_key, "invalid 'agent'")
+        clean_agent = agent.strip()
+        if _parse_iso(row.get("last_seen")) is None or _parse_iso(row.get("since")) is None:
+            return _bad_entry(clean_agent, "invalid timestamps")
         seq_val = row.get("seq")
-        if type(seq_val) is not int or seq_val <= 0 or seq_val > MAX_SEQ:
-            return {}, 1, f"Waiters file {WAITERS_NAME} has a malformed entry for '{agent.strip()}' (invalid 'seq')."
+        if not _is_bounded_seq(seq_val):
+            return _bad_entry(clean_agent, "invalid 'seq'")
         if seq_val in seen_seqs:
-            return {}, 1, f"Waiters file {WAITERS_NAME} has duplicate sequence number {seq_val}."
+            return _bad(f"has duplicate sequence number {seq_val}.")
         seen_seqs.add(seq_val)
         max_seen_seq = max(max_seen_seq, seq_val)
+        key = clean_agent.casefold()
+        if key in validated:
+            return _bad(f"has duplicate waiter entries for '{clean_agent}'.")
 
-        key = agent.strip().casefold()
-        if key in seen_agents:
-            return {}, 1, f"Waiters file {WAITERS_NAME} has duplicate waiter entries for '{agent.strip()}'."
-        seen_agents.add(key)
-
-        raw_job = row.get("job")
-        if raw_job is not None and not isinstance(raw_job, str):
-            return {}, 1, f"Waiters file {WAITERS_NAME} has a malformed entry for '{agent.strip()}' (invalid 'job')."
-
-        raw_mono = row.get("last_seen_mono")
-        row_mono: float | None = None
-        if raw_mono is not None:
-            row_mono = _bounded_nonneg_float(raw_mono)
-            if row_mono is None:
-                return (
-                    {},
-                    1,
-                    f"Waiters file {WAITERS_NAME} has a malformed entry for '{agent.strip()}' (invalid 'last_seen_mono').",
-                )
-
-        raw_waiter_id = row.get("waiter_id")
-        if raw_waiter_id is not None and (not isinstance(raw_waiter_id, str) or not raw_waiter_id.strip()):
-            return (
-                {},
-                1,
-                f"Waiters file {WAITERS_NAME} has a malformed entry for '{agent.strip()}' (invalid 'waiter_id').",
-            )
-
-        raw_orig_seq = row.get("orig_seq")
-        if raw_orig_seq is not None and (
-            type(raw_orig_seq) is not int or raw_orig_seq <= 0 or raw_orig_seq > MAX_SEQ
+        for field, pred in (
+            ("job", lambda val: isinstance(val, str)),
+            ("last_seen_mono", lambda val: _bounded_nonneg_float(val) is not None),
+            ("waiter_id", _is_nonempty_str),
+            ("orig_seq", _is_bounded_seq),
         ):
-            return (
-                {},
-                1,
-                f"Waiters file {WAITERS_NAME} has a malformed entry for '{agent.strip()}' (invalid 'orig_seq').",
-            )
+            if row.get(field) is not None and not pred(row[field]):
+                return _bad_entry(clean_agent, f"invalid '{field}'")
 
-        normalized: dict[str, object] = {
-            "agent": agent.strip(),
-            "job": (raw_job or "a job").strip() or "a job",
-            "seq": seq_val,
-            "since": row["since"],
-            "last_seen": row["last_seen"],
+        entry: dict[str, object] = {
+            "agent": clean_agent, "job": (row.get("job") or "a job").strip() or "a job",
+            "seq": seq_val, "since": row["since"], "last_seen": row["last_seen"],
         }
-        if raw_waiter_id is not None:
-            normalized["waiter_id"] = raw_waiter_id.strip()
-        if raw_orig_seq is not None:
-            normalized["orig_seq"] = raw_orig_seq
-        if row_mono is not None:
-            normalized["last_seen_mono"] = row_mono
-        validated[key] = normalized
+        for opt_key, transform in (
+            ("waiter_id", str.strip), ("orig_seq", int), ("last_seen_mono", float)
+        ):
+            if row.get(opt_key) is not None:
+                entry[opt_key] = transform(row[opt_key])
+        validated[key] = entry
 
     if stored_next <= max_seen_seq:
-        return {}, 1, f"Waiters file {WAITERS_NAME} is schema-invalid ('next_seq' must exceed all waiter seq values)."
-
+        return _bad("is schema-invalid ('next_seq' must exceed all waiter seq values).")
     return validated, stored_next, None
 
 
 def _load_waiters(
-    folder: Path,
-    when: datetime,
-    mono_now: float | None,
-    boot: HostBoot | None,
-    waiter_ttl_minutes: int,
+    folder: Path, when: datetime, mono_now: float | None,
+    boot: HostBoot | None, waiter_ttl_minutes: int,
 ) -> tuple[dict[str, dict], int, str | None]:
-    """Load and validate live waiters keyed by casefolded agent name plus next monotonic sequence.
-
-    Always validates the queue document BEFORE any earlier-boot discard. Any unreadable or
-    schema-invalid queue file returns an error string so admission fails closed (``77``) and
-    preserves the file rather than silently dropping FIFO order.
-    """
+    """Validate and load live waiters; corrupt/malformed files fail closed before boot discard."""
     doc = read_json(folder / WAITERS_NAME)
     if doc is None:
         return {}, 1, None
-
     validated, stored_next, err = _validate_waiters_doc(doc)
     if err is not None:
         return {}, 1, err
-
-    # Only a schema-valid queue document from an earlier boot is discarded as empty.
     if is_earlier_boot(doc, boot)[0]:
         return {}, 1, None
 
@@ -821,34 +650,27 @@ def _load_waiters(
         row_mono = row.get("last_seen_mono")
         seen = _parse_iso(row.get("last_seen"))
         assert seen is not None  # guaranteed by _validate_waiters_doc
-        # Expiration: prefer boot-scoped monotonic clock when available (immune to wall-clock jumps).
         if mono_now is not None and isinstance(row_mono, (int, float)):
             elapsed = mono_now - float(row_mono)
             if elapsed < -1.0 or elapsed > ttl_seconds:
                 continue
-        else:
-            # Wall-clock fallback (e.g. unit tests injecting ``now`` without ``mono_fn``).
-            if when - seen > ttl or seen - when > ttl:
-                continue
+        elif abs(when - seen) > ttl:
+            continue
         live[key] = row
-
     return live, stored_next, None
 
 
 def _boot_fields(boot: HostBoot | None) -> dict:
     if boot is None:
         return {}
-    out: dict = {}
-    if boot.boot_id is not None:
-        out["boot_id"] = boot.boot_id
-    if boot.boot_time is not None:
-        out["boot_time"] = boot.boot_time
-    if boot.uptime_seconds is not None:
-        out["uptime_seconds"] = boot.uptime_seconds
-    return out
+    pairs = (("boot_id", boot.boot_id), ("boot_time", boot.boot_time),
+             ("uptime_seconds", boot.uptime_seconds))
+    return {key: val for key, val in pairs if val is not None}
 
 
-def _save_waiters(folder: Path, waiters: dict[str, dict], next_seq: int, boot: HostBoot | None) -> None:
+def _save_waiters(
+    folder: Path, waiters: dict[str, dict], next_seq: int, boot: HostBoot | None
+) -> None:
     path = folder / WAITERS_NAME
     if not waiters:
         unlink_retry(path)
@@ -858,7 +680,7 @@ def _save_waiters(folder: Path, waiters: dict[str, dict], next_seq: int, boot: H
 
 
 def _waiter_matches_consumed(row: dict, seat_record: dict) -> bool:
-    """Return True only if ``row`` is the exact queue entry consumed when ``seat_record`` was acquired."""
+    """Return True only if ``row`` is the exact queue entry consumed by ``seat_record``."""
     if not isinstance(row, dict) or not isinstance(seat_record, dict):
         return False
     consumed_id = seat_record.get("consumed_waiter_id")
@@ -866,20 +688,19 @@ def _waiter_matches_consumed(row: dict, seat_record: dict) -> bool:
         row_id = row.get("waiter_id")
         return isinstance(row_id, str) and row_id.strip() == consumed_id
     consumed_seq = seat_record.get("consumed_waiter_seq")
-    consumed_since = seat_record.get("consumed_waiter_since")
-    if isinstance(consumed_seq, int) and not isinstance(consumed_seq, bool) and consumed_seq > 0:
+    if _is_pos_int(consumed_seq):
         seq_match = row.get("seq") == consumed_seq or row.get("orig_seq") == consumed_seq
-        return seq_match and row.get("since") == consumed_since
+        return seq_match and row.get("since") == seat_record.get("consumed_waiter_since")
     return False
 
 
-def _reconcile_waiter_for_agent(folder: Path, agent_key: str, seat_record: dict | None = None) -> str | None:
-    """Validate waiters.json and remove only the leftover waiter entry tied to ``seat_record``.
-
-    Returns an error string (leaving damaged bytes untouched) if ``waiters.json`` is malformed.
-    """
+def _reconcile_waiter_for_agent(
+    folder: Path, agent_key: str, seat_record: dict | None = None
+) -> str | None:
+    """Validate waiters.json and remove only the leftover entry tied to ``seat_record``."""
     if seat_record is not None and (
-        seat_record.get("consumed_waiter_id") is None and seat_record.get("consumed_waiter_seq") is None
+        seat_record.get("consumed_waiter_id") is None
+        and seat_record.get("consumed_waiter_seq") is None
     ):
         return None
     doc = read_json(folder / WAITERS_NAME)
@@ -888,316 +709,259 @@ def _reconcile_waiter_for_agent(folder: Path, agent_key: str, seat_record: dict 
     validated, _next_seq, err = _validate_waiters_doc(doc)
     if err is not None:
         return err
-    remaining: dict[str, dict] = {}
-    removed = False
-    for key, row in validated.items():
-        if key == agent_key and (seat_record is None or _waiter_matches_consumed(row, seat_record)):
-            removed = True
-            continue
-        remaining[key] = row
-    if not removed:
+    remaining = {
+        key: row for key, row in validated.items()
+        if key != agent_key
+        or (seat_record is not None and not _waiter_matches_consumed(row, seat_record))
+    }
+    if len(remaining) == len(validated):
         return None
     try:
         if not remaining:
             unlink_retry(folder / WAITERS_NAME)
-            return None
-        updated = dict(doc)
-        updated["waiters"] = remaining
-        write_json_atomic(folder / WAITERS_NAME, updated)
+        else:
+            write_json_atomic(folder / WAITERS_NAME, {**doc, "waiters": remaining})
     except OSError:
         pass
     return None
 
 
-def _prune_leftover_stale_waiters(waiters: dict[str, dict], seats: list[dict]) -> None:
-    """Drop only leftover waiter entries whose exact identity was consumed by a now-stale seat."""
-    for seat in seats:
-        if seat["state"] != "stale":
-            continue
-        key = seat["key"]
-        if not key or key not in waiters:
-            continue
-        rec = seat.get("record")
-        if isinstance(rec, dict) and _waiter_matches_consumed(waiters[key], rec):
-            waiters.pop(key, None)
-
-
-def _compact_waiter_seqs(waiters: dict[str, dict]) -> int:
-    """Renumber live waiters ``1..N`` in strict FIFO order while preserving waiter identity.
-
-    Preserves ``waiter_id`` untouched and records ``orig_seq`` on entries whose ``seq`` changes so
-    legacy sequence-based reconciliation (seats without ``consumed_waiter_id``) still matches.
-    Returns the next free sequence number ``N + 1``.
-    """
-    ordered = sorted(waiters.values(), key=lambda r: (int(r["seq"]), str(r.get("since") or "")))
-    for new_seq, row in enumerate(ordered, start=1):
-        old_seq = int(row["seq"])
-        if old_seq != new_seq and "orig_seq" not in row:
-            row["orig_seq"] = old_seq
-        row["seq"] = new_seq
-    return len(ordered) + 1
-
-
 def _note_waiter(
-    waiters: dict[str, dict],
-    next_seq: int,
-    agent: str,
-    job: str,
-    when: datetime,
-    mono_now: float | None,
+    waiters: dict[str, dict], next_seq: int, agent: str, job: str,
+    when: datetime, mono_now: float | None,
 ) -> int:
-    key = agent.casefold()
-    stamp = when.isoformat(timespec="microseconds")
+    key, stamp = agent.casefold(), when.isoformat(timespec="microseconds")
     row = waiters.get(key)
     if row is None:
         if next_seq >= MAX_SEQ:
-            next_seq = _compact_waiter_seqs(waiters)
-        entry: dict = {
-            "agent": agent,
-            "job": job,
-            "seq": next_seq,
-            "waiter_id": uuid.uuid4().hex,
-            "since": stamp,
-            "last_seen": stamp,
+            # Compact live waiters 1..N in FIFO order, preserving waiter_id and orig_seq.
+            ordered = sorted(waiters.values(), key=_waiter_sort_key)
+            for new_seq, item in enumerate(ordered, start=1):
+                old_seq = int(item["seq"])
+                if old_seq != new_seq and "orig_seq" not in item:
+                    item["orig_seq"] = old_seq
+                item["seq"] = new_seq
+            next_seq = len(ordered) + 1
+        row = {
+            "agent": agent, "job": job, "seq": next_seq,
+            "waiter_id": uuid.uuid4().hex, "since": stamp, "last_seen": stamp,
         }
-        if mono_now is not None:
-            entry["last_seen_mono"] = round(mono_now, 3)
-        waiters[key] = entry
-        return next_seq + 1
-    row["job"] = job
-    row["last_seen"] = stamp
+        waiters[key] = row
+        next_seq += 1
+    else:
+        row["job"], row["last_seen"] = job, stamp
     if mono_now is not None:
         row["last_seen_mono"] = round(mono_now, 3)
     return next_seq
 
 
-def _first_waiter(waiters: dict[str, dict], skip: frozenset[str] = frozenset()) -> dict | None:
-    """Return the lowest-``seq`` eligible waiter in linear time."""
-    return min(
-        (r for k, r in waiters.items() if k not in skip),
-        key=lambda r: (int(r["seq"]), str(r.get("since") or "")),
-        default=None,
-    )
+# --------------------------------------------------------------------------- acquire / release
 
 
-def _sorted_waiters(waiters: dict[str, dict]) -> list[dict]:
-    return sorted(waiters.values(), key=lambda r: (int(r["seq"]), str(r.get("since") or "")))
-
-
-# --------------------------------------------------------------------------- acquire / attach / release
-
-
-def _safe_boot(boot_fn: Callable[[], HostBoot]) -> tuple[HostBoot | None, str | None]:
+def _locked_action(
+    directory: str | Path | None,
+    mutex_fn: Callable,
+    err_prefix: str | Callable[[Path], str],
+    body: Callable[[Path], object],
+    *,
+    resolved_folder: Path | None = None,
+) -> object:
+    """Run a mutex-guarded state action with uniform platform, lock, and I/O error handling."""
+    if resolved_folder is None:
+        try:
+            ensure_supported_platform()
+        except UnsupportedPlatformError as exc:
+            return ActionResult(EXIT_USAGE, str(exc))
+        folder = resolve_dir(directory)
+    else:
+        folder = resolved_folder
     try:
-        return boot_fn(), None
-    except UnsupportedPlatformError as exc:
-        return None, str(exc)
+        with mutex_fn(folder / MUTEX_NAME, timeout=MUTEX_TIMEOUT_SECONDS):
+            return body(folder)
+    except TimeoutError:
+        return ActionResult(EXIT_WAIT_BUSY, MSG_BUSY)
+    except OSError as exc:
+        prefix = err_prefix(folder) if callable(err_prefix) else err_prefix
+        return ActionResult(EXIT_CANNOT_CHECK, f"{prefix}: {exc}")
 
 
 def acquire(
-    agent: str,
-    job: str,
-    *,
-    directory: str | Path | None = None,
-    pid: int | None = None,
-    pid_started: float | None = None,
-    pid_start_ticks: int | None = None,
-    launching: bool = False,
-    now: datetime | None = None,
-    mono_fn: Callable[[], float] | None = None,
-    mem_fn: MemoryReader | None = None,
-    identity_fn: IdentityFn = process_identity,
-    boot_fn: Callable[[], HostBoot] = host_boot_identity,
-    mutex_fn: Callable = file_mutex,
-    config: SlotConfig | None = None,
+    agent: str, job: str, *,
+    directory: str | Path | None = None, pid: int | None = None,
+    pid_started: float | None = None, pid_start_ticks: int | None = None,
+    launching: bool = False, now: datetime | None = None,
+    mono_fn: MonoFn | None = None, mem_fn: MemoryReader | None = None,
+    identity_fn: IdentityFn = process_identity, boot_fn: BootFn = host_boot_identity,
+    mutex_fn: Callable = file_mutex, config: SlotConfig | None = None,
 ) -> AcquireResult:
-    """Attempt to acquire a heavy-job seat. Returns ``AcquireResult(code, message, lease_id, seat)``."""
+    """Attempt to acquire a heavy-job seat. Returns ``AcquireResult``."""
     clean_agent = str(agent).strip() if agent is not None else ""
     clean_job = str(job).strip() if job is not None else ""
-    if not clean_agent:
-        return AcquireResult(EXIT_USAGE, "Agent name must not be empty.")
-    if not clean_job:
-        return AcquireResult(EXIT_USAGE, "Job name must not be empty.")
-    if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0):
-        return AcquireResult(EXIT_USAGE, "PID must be a positive integer.")
+    for bad, msg in (
+        (not clean_agent, "Agent name must not be empty."),
+        (not clean_job, "Job name must not be empty."),
+        (pid is not None and not _is_pos_int(pid), "PID must be a positive integer."),
+    ):
+        if bad:
+            return AcquireResult(EXIT_USAGE, msg)
 
-    folder = resolve_dir(directory)
-    me = clean_agent.casefold()
-
+    folder, me = resolve_dir(directory), clean_agent.casefold()
+    resolved_started, resolved_ticks = pid_started, pid_start_ticks
     try:
         ensure_supported_platform()
+        if pid is not None and resolved_started is None and resolved_ticks is None:
+            pinfo = identity_fn(pid)
+            if pinfo.state == "gone":
+                return AcquireResult(EXIT_USAGE, f"Process {pid} is not running ({pinfo.detail}).")
+            resolved_started, resolved_ticks = pinfo.started, pinfo.start_ticks
     except UnsupportedPlatformError as exc:
         return AcquireResult(EXIT_USAGE, str(exc))
-
-    resolved_started = pid_started
-    resolved_ticks = pid_start_ticks
-    if pid is not None and resolved_started is None and resolved_ticks is None:
-        try:
-            pinfo = identity_fn(pid)
-        except UnsupportedPlatformError as exc:
-            return AcquireResult(EXIT_USAGE, str(exc))
-        if pinfo.state == "gone":
-            return AcquireResult(EXIT_USAGE, f"Process {pid} is not running ({pinfo.detail}).")
-        resolved_started = pinfo.started
-        resolved_ticks = pinfo.start_ticks
 
     committed = False
     warnings_list: list[str] = []
     try:
         with mutex_fn(folder / MUTEX_NAME, timeout=MUTEX_TIMEOUT_SECONDS):
-            # Sample wall time, monotonic clock, and boot/uptime INSIDE the mutex so a stale
-            # pre-lock sample can never evict a live seat or drop a newly enqueued waiter.
-            boot, boot_err = _safe_boot(boot_fn)
-            if boot_err is not None:
-                return AcquireResult(EXIT_USAGE, boot_err)
-            when = _now(now)
-            mono_now = _mono(now, mono_fn)
-
+            # Sample clocks and boot/uptime INSIDE the mutex so pre-lock samples never evict seats.
+            try:
+                boot = boot_fn()
+            except UnsupportedPlatformError as exc:
+                return AcquireResult(EXIT_USAGE, str(exc))
+            when, mono_now = _now(now), _mono(now, mono_fn)
             cfg, cfg_err = load_config(folder, config)
             if cfg_err is not None:
                 return AcquireResult(EXIT_CANNOT_CHECK, cfg_err)
-
             drain_info = read_drain(folder)
             max_val, max_why = read_max(folder, default_max=cfg.max_seats)
             max_holders = min(max_val, MAX_SEATS)
-            draining = drain_info["active"] or max_holders == 0
-
-            seats = _seat_views(
-                folder,
-                when,
-                identity_fn,
-                boot,
-                cfg.lock_ttl_minutes,
-                launch_timeout_minutes=cfg.launch_timeout_minutes,
-                mono_now=mono_now,
+            seats = _seat_views(folder, when, cfg, identity_fn, boot, mono_now)
+            waiters, next_seq, waiters_err = _load_waiters(
+                folder, when, mono_now, boot, cfg.waiter_ttl_minutes
             )
-            waiters, next_seq, waiters_err = _load_waiters(folder, when, mono_now, boot, cfg.waiter_ttl_minutes)
 
-            if draining:
-                reason = drain_info["reason"] or max_why
-                # Refresh existing waiter so it does not silently expire during a short drain.
-                if waiters_err is None and me in waiters:
-                    next_seq = _note_waiter(waiters, next_seq, clean_agent, clean_job, when, mono_now)
+            def _wait(
+                code: int, msg: str | Callable[[], str], *, enqueue: bool = True
+            ) -> AcquireResult:
+                nonlocal next_seq
+                if enqueue:
+                    next_seq = _note_waiter(
+                        waiters, next_seq, clean_agent, clean_job, when, mono_now
+                    )
                     _save_waiters(folder, waiters, next_seq, boot)
-                detail = f" ({reason})" if reason else ""
-                return AcquireResult(
-                    EXIT_WAIT_BUSY,
-                    f"The heavy-job slot is draining{detail}. No new heavy jobs may start right now.",
-                )
+                return AcquireResult(code, msg() if callable(msg) else msg)
 
-            corrupt_seats = [s for s in seats if s["state"] == "corrupt"]
+            if drain_info["active"] or max_holders == 0:
+                reason = drain_info["reason"] or max_why
+                detail = f" ({reason})" if reason else ""
+                # Refresh existing waiter so it does not silently expire during a short drain.
+                return _wait(
+                    EXIT_WAIT_BUSY,
+                    f"The heavy-job slot is draining{detail}. "
+                    "No new heavy jobs may start right now.",
+                    enqueue=(waiters_err is None and me in waiters),
+                )
+            corrupt_seats = [seat for seat in seats if seat["state"] == "corrupt"]
             if corrupt_seats:
-                affected = ", ".join(f"seat {s['seat']} ({s['path'].name})" for s in corrupt_seats)
+                affected = ", ".join(
+                    f"seat {seat['seat']} ({seat['path'].name})" for seat in corrupt_seats
+                )
                 return AcquireResult(
                     EXIT_CANNOT_CHECK,
                     f"Cannot safely admit a job because {affected} is unreadable or invalid: "
                     f"{corrupt_seats[0]['why']}",
                 )
-
             if waiters_err is not None:
                 repair_cmd = format_cli_command("repair-queue", folder=folder)
                 return AcquireResult(
                     EXIT_CANNOT_CHECK,
-                    f"Cannot safely admit a job because the waiter queue at {folder / WAITERS_NAME} is unreadable or invalid: "
-                    f"{waiters_err} Run `{repair_cmd}` to back up the damaged file and reset to an empty queue "
+                    f"Cannot safely admit a job because the waiter queue at "
+                    f"{folder / WAITERS_NAME} is unreadable or invalid: {waiters_err} "
+                    f"Run `{repair_cmd}` to back up the damaged file and reset to an empty queue "
                     "(this clears prior FIFO wait order).",
                 )
-
-            _prune_leftover_stale_waiters(waiters, seats)
-
-            live = [s for s in seats if s["state"] == "held"]
-            mine = next((s for s in live if s["key"] == me), None)
+            for seat in seats:
+                key, rec = seat["key"], seat.get("record")
+                if seat["state"] == "stale" and key in waiters and isinstance(rec, dict):
+                    if _waiter_matches_consumed(waiters[key], rec):
+                        waiters.pop(key, None)
+            live = [seat for seat in seats if seat["state"] == "held"]
+            mine = next((seat for seat in live if seat["key"] == me), None)
             if mine is not None:
                 warn_suffix = f" Warning: {mine['warning']}" if mine.get("warning") else ""
                 return AcquireResult(
                     EXIT_WAIT_BUSY,
                     f"You already hold seat {mine['seat']} for {mine['record']['job']} "
-                    f"(one seat per agent). Release it before starting another heavy job.{warn_suffix}",
+                    f"(one seat per agent). Release it before starting another heavy job."
+                    f"{warn_suffix}",
                 )
-
-            # Read memory INSIDE the mutex right before the admission decision, compared in exact bytes.
+            # Read memory INSIDE the mutex right before admission, compared in exact bytes.
             try:
                 reading, mem_err = read_memory_diagnostic(mem_fn)
             except UnsupportedPlatformError as exc:
                 return AcquireResult(EXIT_USAGE, str(exc))
-
             if reading is None:
-                next_seq = _note_waiter(waiters, next_seq, clean_agent, clean_job, when, mono_now)
-                _save_waiters(folder, waiters, next_seq, boot)
-                return AcquireResult(EXIT_CANNOT_CHECK, mem_err or MSG_NO_MEMORY_READING)
-
-            free_gib = _fmt_gib(reading.avail_bytes)
-            total_gib = _fmt_gib(reading.total_bytes)
-
+                return _wait(EXIT_CANNOT_CHECK, mem_err or MSG_NO_MEMORY_READING)
+            free_gib, total_gib = reading.avail_bytes / GIB, reading.total_bytes / GIB
             if reading.avail_bytes < cfg.first_seat_min_free_bytes:
-                next_seq = _note_waiter(waiters, next_seq, clean_agent, clean_job, when, mono_now)
-                _save_waiters(folder, waiters, next_seq, boot)
-                floor_gib = _fmt_gib(cfg.first_seat_min_free_bytes)
-                shown = _fmt_below_gib(reading.avail_bytes, cfg.first_seat_min_free_bytes)
-                return AcquireResult(
-                    EXIT_WAIT_MEMORY,
-                    f"Only {shown} of {total_gib:.0f} GiB memory is free. "
-                    f"A heavy job needs {floor_gib:.0f} GiB. Wait and try again.",
-                )
+                def _low_mem_msg() -> str:
+                    floor_gib = cfg.first_seat_min_free_bytes / GIB
+                    shown = _fmt_below_gib(reading.avail_bytes, cfg.first_seat_min_free_bytes)
+                    return (
+                        f"Only {shown} of {total_gib:.0f} GiB memory is free. "
+                        f"A heavy job needs {floor_gib:.0f} GiB. Wait and try again."
+                    )
 
+                return _wait(EXIT_WAIT_MEMORY, _low_mem_msg)
             if len(live) >= max_holders:
-                next_seq = _note_waiter(waiters, next_seq, clean_agent, clean_job, when, mono_now)
-                _save_waiters(folder, waiters, next_seq, boot)
-                seat_warnings = [str(s["warning"]) for s in live if s.get("warning")]
-                warn_suffix = f" Warning: {' '.join(seat_warnings)}" if seat_warnings else ""
-                if len(live) == 1:
-                    return AcquireResult(EXIT_WAIT_BUSY, f"{_busy_text(live[0]['record'])}{warn_suffix}")
-                one, two = live[0]["record"], live[1]["record"]
-                return AcquireResult(
-                    EXIT_WAIT_BUSY,
-                    f"Both heavy-job seats are in use: {_who(one)} since {_clock(one.get('acquired_at'))} and "
-                    f"{_who(two)} since {_clock(two.get('acquired_at'))}. {ASK_AGAIN}{warn_suffix}",
-                )
+                def _busy_msg() -> str:
+                    seat_warns = [str(seat["warning"]) for seat in live if seat.get("warning")]
+                    warn_suffix = f" Warning: {' '.join(seat_warns)}" if seat_warns else ""
+                    if len(live) == 1:
+                        return f"{_busy_text(live[0]['record'])}{warn_suffix}"
+                    one, two = live[0]["record"], live[1]["record"]
+                    return (
+                        f"Both heavy-job seats are in use: {_who(one)} since "
+                        f"{_clock(one.get('acquired_at'))} and {_who(two)} since "
+                        f"{_clock(two.get('acquired_at'))}. {ASK_AGAIN}{warn_suffix}"
+                    )
 
-            first = _first_waiter(waiters, skip=frozenset(s["key"] for s in live if s["key"]))
+                return _wait(EXIT_WAIT_BUSY, _busy_msg)
+            skip_keys = frozenset(seat["key"] for seat in live if seat["key"])
+            first = min(
+                (row for key, row in waiters.items() if key not in skip_keys),
+                key=_waiter_sort_key, default=None,
+            )
             if first is not None and str(first["agent"]).casefold() != me:
-                next_seq = _note_waiter(waiters, next_seq, clean_agent, clean_job, when, mono_now)
-                _save_waiters(folder, waiters, next_seq, boot)
-                turn = (
-                    f"it is {first['agent']}'s turn ({first.get('job') or 'a job'}, waiting "
-                    f"since {_clock(first.get('since'))}). {ASK_AGAIN}"
-                )
-                if not live:
-                    return AcquireResult(EXIT_WAIT_BUSY, f"The slot is free, but {turn}")
-                return AcquireResult(EXIT_WAIT_BUSY, f"The second heavy-job seat is free, but {turn}")
-
-            if live and reading.avail_bytes < cfg.second_seat_min_free_bytes:
-                next_seq = _note_waiter(waiters, next_seq, clean_agent, clean_job, when, mono_now)
-                _save_waiters(folder, waiters, next_seq, boot)
-                second_gib = _fmt_gib(cfg.second_seat_min_free_bytes)
-                shown = _fmt_below_gib(reading.avail_bytes, cfg.second_seat_min_free_bytes)
-                return AcquireResult(
+                return _wait(
                     EXIT_WAIT_BUSY,
-                    _busy_text(
+                    lambda: (
+                        f"{'The slot' if not live else 'The second heavy-job seat'} is free, "
+                        f"but it is {first['agent']}'s turn ({first.get('job') or 'a job'}, "
+                        f"waiting since {_clock(first.get('since'))}). {ASK_AGAIN}"
+                    ),
+                )
+            if live and reading.avail_bytes < cfg.second_seat_min_free_bytes:
+                return _wait(
+                    EXIT_WAIT_BUSY,
+                    lambda: _busy_text(
                         live[0]["record"],
-                        f"A second heavy job may start only when {second_gib:.0f} GiB of memory is free; "
-                        f"now {shown} of {total_gib:.0f} GiB is free. ",
+                        "A second heavy job may start only when "
+                        f"{cfg.second_seat_min_free_bytes / GIB:.0f} GiB of memory is free; now "
+                        f"{_fmt_below_gib(reading.avail_bytes, cfg.second_seat_min_free_bytes)} "
+                        f"of {total_gib:.0f} GiB is free. ",
                     ),
                 )
 
-            target = next(s for s in seats if s["state"] != "held")
+            target = next(seat for seat in seats if seat["state"] != "held")
             lease_id = uuid.uuid4().hex
             consumed_row = waiters.get(me)
+            expires_at = when + timedelta(minutes=cfg.lock_ttl_minutes)
             doc: dict[str, object] = {
-                "version": 2,
-                "lease_id": lease_id,
-                "agent": clean_agent,
-                "job": clean_job,
-                "pid": pid,
-                "pid_started": resolved_started,
-                "pid_start_ticks": resolved_ticks,
-                "child_pid": None,
-                "child_pid_started": None,
-                "child_pid_start_ticks": None,
-                "launching": bool(launching),
-                **_boot_fields(boot),
+                "version": 2, "lease_id": lease_id, "agent": clean_agent, "job": clean_job,
+                "pid": pid, "pid_started": resolved_started, "pid_start_ticks": resolved_ticks,
+                "child_pid": None, "child_pid_started": None, "child_pid_start_ticks": None,
+                "launching": bool(launching), **_boot_fields(boot),
                 "acquired_at": when.isoformat(timespec="microseconds"),
-                "expires_at": (when + timedelta(minutes=cfg.lock_ttl_minutes)).isoformat(timespec="microseconds"),
+                "expires_at": expires_at.isoformat(timespec="microseconds"),
             }
             if consumed_row is not None:
                 if consumed_row.get("waiter_id"):
@@ -1206,17 +970,17 @@ def acquire(
                 doc["consumed_waiter_since"] = consumed_row["since"]
             if mono_now is not None:
                 doc["acquired_mono"] = round(mono_now, 3)
-            # Write the seat durably BEFORE popping the waiter so a write failure never loses queue position.
+            # Write seat durably BEFORE popping waiter so write failure never loses queue place.
             write_json_atomic(target["path"], doc)
             committed = True
-            # The seat is now committed: queue cleanup or mutex unlock/close failure must NEVER hide the lease ID.
+            # Seat is committed: cleanup or unlock failure must NEVER hide the lease ID.
             if target["state"] == "stale" and target.get("warning"):
                 warnings_list.append(f"Warning: {target['warning']}")
             if launching and (boot is None or not boot.boot_id):
                 warnings_list.append(
-                    "Warning: reliable host boot_id evidence was unavailable while creating this launch "
-                    "reservation; if the launcher exits before recording the child PID, the seat will remain held "
-                    "until host reboot or manual lease-based release."
+                    "Warning: reliable host boot_id evidence was unavailable while creating this "
+                    "launch reservation; if the launcher exits before recording the child PID, "
+                    "the seat will remain held until host reboot or manual lease-based release."
                 )
             if me in waiters:
                 waiters.pop(me, None)
@@ -1224,48 +988,40 @@ def acquire(
                     _save_waiters(folder, waiters, next_seq, boot)
                 except OSError as exc:
                     warnings_list.append(
-                        f"Warning: seat {target['seat']} is held, but waiter queue cleanup failed ({exc})."
+                        f"Warning: seat {target['seat']} is held, "
+                        f"but waiter queue cleanup failed ({exc})."
                     )
-    except TimeoutError as exc:
+    except (TimeoutError, OSError) as exc:
+        is_timeout = isinstance(exc, TimeoutError)
         if not committed:
-            return AcquireResult(EXIT_WAIT_BUSY, MSG_BUSY)
+            return (
+                AcquireResult(EXIT_WAIT_BUSY, MSG_BUSY) if is_timeout
+                else AcquireResult(EXIT_CANNOT_CHECK, f"Could not update slot state: {exc}")
+            )
+        verb = "timed out" if is_timeout else "failed"
         warnings_list.append(
-            f"Warning: seat {target['seat']} is held, but releasing the state mutex timed out ({exc})."
-        )
-    except OSError as exc:
-        if not committed:
-            return AcquireResult(EXIT_CANNOT_CHECK, f"Could not update slot state: {exc}")
-        warnings_list.append(
-            f"Warning: seat {target['seat']} is held, but releasing the state mutex failed ({exc})."
+            f"Warning: seat {target['seat']} is held, "
+            f"but releasing the state mutex {verb} ({exc})."
         )
 
-    cleanup_warning: str | None = " ".join(warnings_list) if warnings_list else None
-
+    cleanup_warning = " ".join(warnings_list) if warnings_list else None
     took_over = " (the old holder had finished)" if target["state"] == "stale" else ""
     beside = f", next to {_who(live[0]['record'])}" if live else ""
     message = (
-        f"You have seat {target['seat']} of the heavy-job slot for {clean_job}{took_over}{beside}. "
-        f"Lease ID: {lease_id}. Free memory: {free_gib:.1f} GiB. "
-        f"Release it with your lease ID when the job ends."
+        f"You have seat {target['seat']} of the heavy-job slot for {clean_job}"
+        f"{took_over}{beside}. Lease ID: {lease_id}. Free memory: {free_gib:.1f} GiB. "
+        "Release it with your lease ID when the job ends."
     )
     if cleanup_warning:
         message = f"{message} {cleanup_warning}"
     return AcquireResult(
-        EXIT_OK,
-        message,
-        lease_id=lease_id,
-        seat=target["seat"],
-        warning=cleanup_warning,
+        EXIT_OK, message, lease_id=lease_id, seat=target["seat"], warning=cleanup_warning
     )
 
 
 def attach_child(
-    lease_id: str,
-    child_pid: int,
-    child_info: ProcInfo,
-    *,
-    directory: str | Path | None = None,
-    mutex_fn: Callable = file_mutex,
+    lease_id: str, child_pid: int, child_info: ProcInfo, *,
+    directory: str | Path | None = None, mutex_fn: Callable = file_mutex,
 ) -> bool:
     """Record the spawned child process identity on an active lease and clear ``launching``."""
     folder = resolve_dir(directory)
@@ -1273,13 +1029,16 @@ def attach_child(
         with mutex_fn(folder / MUTEX_NAME, timeout=MUTEX_TIMEOUT_SECONDS):
             for name in SEAT_NAMES:
                 path = folder / name
-                record = read_json(path)
-                if isinstance(record, dict) and not record.get("corrupt") and record.get("lease_id") == lease_id:
-                    record["child_pid"] = int(child_pid)
-                    record["child_pid_started"] = child_info.started
-                    record["child_pid_start_ticks"] = child_info.start_ticks
-                    record["launching"] = False
-                    write_json_atomic(path, record)
+                rec = read_json(path)
+                if (
+                    isinstance(rec, dict) and not rec.get("corrupt")
+                    and rec.get("lease_id") == lease_id
+                ):
+                    rec.update(
+                        child_pid=int(child_pid), child_pid_started=child_info.started,
+                        child_pid_start_ticks=child_info.start_ticks, launching=False,
+                    )
+                    write_json_atomic(path, rec)
                     return True
     except (TimeoutError, OSError):
         return False
@@ -1287,164 +1046,127 @@ def attach_child(
 
 
 def release(
-    agent: str,
-    lease_id: str,
-    *,
-    directory: str | Path | None = None,
-    mutex_fn: Callable = file_mutex,
+    agent: str, lease_id: str, *,
+    directory: str | Path | None = None, mutex_fn: Callable = file_mutex,
 ) -> ActionResult:
-    """Release a seat by matching both ``agent`` (case-insensitive) and ``lease_id``.
-
-    A delayed, repeated, or wrong lease ID never touches a newer lease or a damaged seat.
-    """
+    """Release a seat by matching ``agent`` (case-insensitive) and ``lease_id``."""
     clean_agent = str(agent).strip() if agent is not None else ""
     clean_lease = str(lease_id).strip() if lease_id is not None else ""
     if not clean_agent:
         return ActionResult(EXIT_USAGE, "Agent name must not be empty.")
     if not clean_lease:
         return ActionResult(EXIT_USAGE, "Lease ID is required to release a seat.")
-    try:
-        ensure_supported_platform()
-    except UnsupportedPlatformError as exc:
-        return ActionResult(EXIT_USAGE, str(exc))
-
-    folder = resolve_dir(directory)
     me = clean_agent.casefold()
-    try:
-        with mutex_fn(folder / MUTEX_NAME, timeout=MUTEX_TIMEOUT_SECONDS):
-            records = [(idx, folder / name, read_json(folder / name)) for idx, name in enumerate(SEAT_NAMES, start=1)]
-            present = [(idx, path, rec) for idx, path, rec in records if rec is not None]
-            if not present:
-                return ActionResult(EXIT_OK, "The heavy-job slot was already free.")
 
-            matched = None
-            same_agent_wrong_lease = False
-            has_corrupt = False
-            for idx, path, rec in present:
-                ok, _err = validate_seat_record(rec)
-                if not ok:
-                    has_corrupt = True
-                    continue
-                rec_agent = rec["agent"].strip().casefold()
-                rec_lease = rec["lease_id"].strip()
-                if rec_agent == me and rec_lease == clean_lease:
+    def _do(folder: Path) -> ActionResult:
+        present = [
+            (idx, folder / name, rec)
+            for idx, name in enumerate(SEAT_NAMES, start=1)
+            if (rec := read_json(folder / name)) is not None
+        ]
+        if not present:
+            return ActionResult(EXIT_OK, "The heavy-job slot was already free.")
+        matched, wrong_lease, has_corrupt = None, False, False
+        for idx, path, rec in present:
+            if not validate_seat_record(rec)[0]:
+                has_corrupt = True
+            elif rec["agent"].strip().casefold() == me:
+                if rec["lease_id"].strip() == clean_lease:
                     matched = (idx, path, rec)
                     break
-                if rec_agent == me:
-                    same_agent_wrong_lease = True
-
-            if matched is not None:
-                _idx, path, rec = matched
-                unlink_retry(path)
-                reconcile_err = _reconcile_waiter_for_agent(folder, me, rec)
-                if reconcile_err is not None:
-                    repair_cmd = format_cli_command("repair-queue", folder=folder)
-                    return ActionResult(
-                        EXIT_CANNOT_CHECK,
-                        f"Your heavy-job seat was released, but waiter queue reconciliation could not proceed: "
-                        f"{reconcile_err} The damaged queue file was preserved at {folder / WAITERS_NAME}. "
-                        f"Run `{repair_cmd}` to back it up and reset to an empty queue (clears prior FIFO order).",
-                    )
-                others = [(i, p, r) for i, p, r in present if p != path]
-                if not others:
-                    return ActionResult(EXIT_OK, "The heavy-job slot is free again.")
-                o_idx, _o_path, o_rec = others[0]
-                o_ok, _ = validate_seat_record(o_rec)
-                if not o_ok:
-                    return ActionResult(
-                        EXIT_OK,
-                        f"Your heavy-job seat is free again. Seat {o_idx} is unreadable and needs inspection.",
-                    )
+                wrong_lease = True
+        if matched is not None:
+            _idx, path, rec = matched
+            unlink_retry(path)
+            reconcile_err = _reconcile_waiter_for_agent(folder, me, rec)
+            if reconcile_err is not None:
+                repair_cmd = format_cli_command("repair-queue", folder=folder)
                 return ActionResult(
-                    EXIT_OK,
-                    f"Your heavy-job seat is free again. {_who(o_rec)} still has the other seat.",
+                    EXIT_CANNOT_CHECK,
+                    "Your heavy-job seat was released, but waiter queue reconciliation could not "
+                    f"proceed: {reconcile_err} The damaged queue file was preserved at "
+                    f"{folder / WAITERS_NAME}. Run `{repair_cmd}` to back it up and reset to an "
+                    "empty queue (clears prior FIFO order).",
                 )
-
-            if same_agent_wrong_lease:
-                return ActionResult(
-                    EXIT_NOT_HOLDER,
-                    f"Lease ID '{clean_lease}' does not match the active lease for {clean_agent}. Nothing changed.",
-                )
-            if has_corrupt:
-                return ActionResult(
-                    EXIT_NOT_HOLDER,
-                    "No seat matched your lease ID, and a damaged seat file cannot be erased without matching lease "
-                    "ownership. Nothing changed.",
-                )
-            names = " and ".join(str(rec.get("agent") or "an unknown agent") for _i, _p, rec in present)
-            return ActionResult(
-                EXIT_NOT_HOLDER,
-                f"The slot is held by {names}, not by your lease. Nothing changed.",
+            others = [item for item in present if item[1] != path]
+            if not others:
+                return ActionResult(EXIT_OK, "The heavy-job slot is free again.")
+            other_idx, _other_path, other_rec = others[0]
+            tail = (
+                f"{_who(other_rec)} still has the other seat."
+                if validate_seat_record(other_rec)[0]
+                else f"Seat {other_idx} is unreadable and needs inspection."
             )
-    except TimeoutError:
-        return ActionResult(EXIT_WAIT_BUSY, MSG_BUSY)
-    except OSError as exc:
-        return ActionResult(EXIT_CANNOT_CHECK, f"Could not update slot state: {exc}")
+            return ActionResult(EXIT_OK, f"Your heavy-job seat is free again. {tail}")
+        if wrong_lease:
+            reason = f"Lease ID '{clean_lease}' does not match the active lease for {clean_agent}."
+        elif has_corrupt:
+            reason = (
+                "No seat matched your lease ID, and a damaged seat file cannot be erased without "
+                "matching lease ownership."
+            )
+        else:
+            names = " and ".join(
+                str(rec.get("agent") or "an unknown agent") for _idx, _path, rec in present
+            )
+            reason = f"The slot is held by {names}, not by your lease."
+        return ActionResult(EXIT_NOT_HOLDER, f"{reason} Nothing changed.")
+
+    return _locked_action(directory, mutex_fn, "Could not update slot state", _do)
 
 
-# --------------------------------------------------------------------------- safe drain & resume
+# --------------------------------------------------------------------------- drain, resume, repair
 
 
 def drain(
-    reason: str = "",
-    *,
-    directory: str | Path | None = None,
-    now: datetime | None = None,
-    mono_fn: Callable[[], float] | None = None,
-    identity_fn: IdentityFn = process_identity,
-    boot_fn: Callable[[], HostBoot] = host_boot_identity,
-    mutex_fn: Callable = file_mutex,
-    config: SlotConfig | None = None,
+    reason: str = "", *, directory: str | Path | None = None,
+    now: datetime | None = None, mono_fn: MonoFn | None = None,
+    identity_fn: IdentityFn = process_identity, boot_fn: BootFn = host_boot_identity,
+    mutex_fn: Callable = file_mutex, config: SlotConfig | None = None,
 ) -> ActionResult:
-    """Stop new admissions atomically under the mutex; running jobs continue and finish normally."""
+    """Stop new admissions atomically under the mutex; running jobs continue normally."""
     folder = resolve_dir(directory)
     try:
         ensure_supported_platform()
     except UnsupportedPlatformError as exc:
         return ActionResult(EXIT_USAGE, str(exc))
     clean_reason = str(reason or "").strip()
-    try:
-        with mutex_fn(folder / MUTEX_NAME, timeout=MUTEX_TIMEOUT_SECONDS):
-            boot, boot_err = _safe_boot(boot_fn)
-            if boot_err is not None:
-                return ActionResult(EXIT_USAGE, boot_err)
-            when = _now(now)
-            mono_now = _mono(now, mono_fn)
-            cfg, _cfg_err = load_config(folder, config)
-            doc = {
-                "version": 2,
-                "draining": True,
-                "reason": clean_reason,
-                "since": when.isoformat(timespec="seconds"),
-            }
-            write_json_atomic(folder / DRAIN_NAME, doc)
-            views = _seat_views(
-                folder,
-                when,
-                identity_fn,
-                boot,
-                cfg.lock_ttl_minutes,
-                launch_timeout_minutes=cfg.launch_timeout_minutes,
-                mono_now=mono_now,
-            )
-            in_use = sum(1 for v in views if v["state"] == "held")
-            corrupt = sum(1 for v in views if v["state"] == "corrupt")
-    except TimeoutError:
-        return ActionResult(EXIT_WAIT_BUSY, MSG_BUSY)
-    except OSError as exc:
-        return ActionResult(EXIT_CANNOT_CHECK, f"Could not enable drain mode: {exc}")
 
+    def _do(resolved: Path) -> tuple[int, int] | ActionResult:
+        try:
+            boot = boot_fn()
+        except UnsupportedPlatformError as exc:
+            return ActionResult(EXIT_USAGE, str(exc))
+        when, mono_now = _now(now), _mono(now, mono_fn)
+        cfg, _cfg_err = load_config(resolved, config)
+        doc = {
+            "version": 2, "draining": True, "reason": clean_reason,
+            "since": when.isoformat(timespec="seconds"),
+        }
+        write_json_atomic(resolved / DRAIN_NAME, doc)
+        views = _seat_views(resolved, when, cfg, identity_fn, boot, mono_now)
+        return (
+            sum(1 for view in views if view["state"] == "held"),
+            sum(1 for view in views if view["state"] == "corrupt"),
+        )
+
+    outcome = _locked_action(
+        directory, mutex_fn, "Could not enable drain mode", _do, resolved_folder=folder
+    )
+    if isinstance(outcome, ActionResult):
+        return outcome
+    in_use, corrupt = outcome
     reason_text = f" ({clean_reason})" if clean_reason else ""
     if in_use == 0 and corrupt == 0:
         return ActionResult(
-            EXIT_OK,
-            f"Draining enabled{reason_text}. No heavy jobs are running (drained).",
+            EXIT_OK, f"Draining enabled{reason_text}. No heavy jobs are running (drained)."
         )
-    parts = []
-    if in_use:
-        parts.append(f"{in_use} seat(s) still in use")
-    if corrupt:
-        parts.append(f"{corrupt} seat(s) unreadable")
+    parts = [
+        text for count, text in (
+            (in_use, f"{in_use} seat(s) still in use"),
+            (corrupt, f"{corrupt} seat(s) unreadable"),
+        ) if count
+    ]
     return ActionResult(
         EXIT_OK,
         f"Draining enabled{reason_text}. No new heavy jobs will start; {', '.join(parts)} — "
@@ -1453,299 +1175,195 @@ def drain(
 
 
 def resume(
-    *,
-    directory: str | Path | None = None,
-    mutex_fn: Callable = file_mutex,
-    config: SlotConfig | None = None,
+    *, directory: str | Path | None = None,
+    mutex_fn: Callable = file_mutex, config: SlotConfig | None = None,
 ) -> ActionResult:
     """Clear drain mode atomically under the mutex."""
-    try:
-        ensure_supported_platform()
-    except UnsupportedPlatformError as exc:
-        return ActionResult(EXIT_USAGE, str(exc))
-    folder = resolve_dir(directory)
-    try:
-        with mutex_fn(folder / MUTEX_NAME, timeout=MUTEX_TIMEOUT_SECONDS):
-            cfg, cfg_err = load_config(folder, config)
-            unlink_retry(folder / DRAIN_NAME)
-            max_val, max_why = read_max(folder, default_max=cfg.max_seats)
-    except TimeoutError:
-        return ActionResult(EXIT_WAIT_BUSY, MSG_BUSY)
-    except OSError as exc:
-        return ActionResult(EXIT_CANNOT_CHECK, f"Could not clear drain mode: {exc}")
+    def _do(folder: Path) -> tuple[str | None, int, str]:
+        cfg, cfg_err = load_config(folder, config)
+        unlink_retry(folder / DRAIN_NAME)
+        max_val, max_why = read_max(folder, default_max=cfg.max_seats)
+        return cfg_err, max_val, max_why
 
+    outcome = _locked_action(directory, mutex_fn, "Could not clear drain mode", _do)
+    if isinstance(outcome, ActionResult):
+        return outcome
+    cfg_err, max_val, max_why = outcome
     if cfg_err is not None:
-        return ActionResult(
-            EXIT_OK,
-            f"Drain marker removed, but configuration is invalid so new admissions remain blocked ({cfg_err}).",
-        )
-    if max_val == 0:
-        return ActionResult(
-            EXIT_OK,
-            f"Drain marker removed, but the effective cap is still 0 ({max_why}) so new admissions remain paused.",
-        )
-    return ActionResult(EXIT_OK, "Draining cleared. Heavy-job admissions resumed.")
-
-
-def _write_bytes_durable(path: Path, data: bytes) -> None:
-    """Durably write raw bytes to ``path`` via temp file + fsync + atomic replace + parent dir fsync."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    try:
-        with open(tmp, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-        _fsync_parent_dir(path.parent)
-    except BaseException:
-        try:
-            unlink_retry(tmp, attempts=3, delay=0.01)
-        except OSError:
-            pass
-        raise
+        tail = f"configuration is invalid so new admissions remain blocked ({cfg_err})."
+    elif max_val == 0:
+        tail = f"the effective cap is still 0 ({max_why}) so new admissions remain paused."
+    else:
+        return ActionResult(EXIT_OK, "Draining cleared. Heavy-job admissions resumed.")
+    return ActionResult(EXIT_OK, f"Drain marker removed, but {tail}")
 
 
 def repair_queue(
-    *,
-    directory: str | Path | None = None,
-    now: datetime | None = None,
-    mutex_fn: Callable = file_mutex,
+    *, directory: str | Path | None = None,
+    now: datetime | None = None, mutex_fn: Callable = file_mutex,
 ) -> ActionResult:
-    """Back up a damaged ``heavy-slot.waiters.json`` next to it with a timestamp and reset to an empty queue.
+    """Back up damaged ``heavy-slot.waiters.json`` and reset to empty; leave valid queues intact."""
+    def _do(folder: Path) -> Path | ActionResult:
+        waiters_path = folder / WAITERS_NAME
+        when = _now(now)
+        try:
+            raw_bytes = read_bytes_retry(waiters_path)
+        except FileNotFoundError:
+            return ActionResult(
+                EXIT_OK, f"No waiter queue file found at {waiters_path}; queue is already empty."
+            )
+        if _validate_waiters_doc(parse_json_bytes(raw_bytes))[2] is None:
+            return ActionResult(
+                EXIT_OK, f"Waiter queue at {waiters_path} is already valid; no changes made."
+            )
+        stamp = when.strftime("%Y%m%dT%H%M%SZ")
+        backup_path = folder / f"{WAITERS_NAME}.corrupt-{stamp}.bak"
+        if backup_path.exists():
+            backup_path = folder / f"{WAITERS_NAME}.corrupt-{stamp}-{uuid.uuid4().hex[:6]}.bak"
+        write_bytes_atomic(
+            backup_path,
+            raw_bytes,
+            sync_dir=_fsync_parent_dir,
+            replace_attempts=1,
+            include_thread=False,
+        )
+        unlink_retry(waiters_path)
+        _fsync_parent_dir(folder)
+        return backup_path
 
-    Reads the queue file bytes ONCE under the mutex and validates those exact bytes before taking
-    any action. An I/O error returns exit 77 and changes nothing; a valid queue is left untouched.
-    """
-    try:
-        ensure_supported_platform()
-    except UnsupportedPlatformError as exc:
-        return ActionResult(EXIT_USAGE, str(exc))
-    folder = resolve_dir(directory)
-    waiters_path = folder / WAITERS_NAME
-    try:
-        with mutex_fn(folder / MUTEX_NAME, timeout=MUTEX_TIMEOUT_SECONDS):
-            when = _now(now)
-            try:
-                raw_bytes = read_bytes_retry(waiters_path)
-            except FileNotFoundError:
-                return ActionResult(EXIT_OK, f"No waiter queue file found at {waiters_path}; queue is already empty.")
-            doc = parse_json_bytes(raw_bytes)
-            _validated, _next_seq, err = _validate_waiters_doc(doc)
-            if err is None:
-                return ActionResult(EXIT_OK, f"Waiter queue at {waiters_path} is already valid; no changes made.")
-            stamp = when.strftime("%Y%m%dT%H%M%SZ")
-            backup_path = folder / f"{WAITERS_NAME}.corrupt-{stamp}.bak"
-            if backup_path.exists():
-                backup_path = folder / f"{WAITERS_NAME}.corrupt-{stamp}-{uuid.uuid4().hex[:6]}.bak"
-            _write_bytes_durable(backup_path, raw_bytes)
-            unlink_retry(waiters_path)
-            _fsync_parent_dir(folder)
-    except TimeoutError:
-        return ActionResult(EXIT_WAIT_BUSY, MSG_BUSY)
-    except OSError as exc:
-        return ActionResult(EXIT_CANNOT_CHECK, f"Could not repair waiter queue at {waiters_path}: {exc}")
-
+    outcome = _locked_action(
+        directory,
+        mutex_fn,
+        lambda folder: f"Could not repair waiter queue at {folder / WAITERS_NAME}",
+        _do,
+    )
+    if isinstance(outcome, ActionResult):
+        return outcome
     return ActionResult(
         EXIT_OK,
-        f"Backed up damaged waiter queue to {backup_path} and reset to an empty queue "
+        f"Backed up damaged waiter queue to {outcome} and reset to an empty queue "
         "(prior FIFO wait order was cleared).",
     )
 
 
-# --------------------------------------------------------------------------- consistent status snapshot
+# --------------------------------------------------------------------------- consistent status
+
+
+def _memory_fields(reading: object) -> dict[str, object]:
+    def _gb(val: int | None) -> float | None:
+        return round(val / GIB, 2) if val is not None else None
+
+    avail, total = (reading.avail_bytes, reading.total_bytes) if reading else (None, None)
+    c_avail = reading.commit_avail_bytes if reading else None
+    c_total = reading.commit_total_bytes if reading else None
+    return {
+        "free_gb": _gb(avail), "total_gb": _gb(total),
+        "free_bytes": avail, "total_bytes": total,
+        "commit_free_gb": _gb(c_avail), "commit_total_gb": _gb(c_total),
+        "commit_free_bytes": c_avail, "commit_total_bytes": c_total,
+        "cgroup_free_bytes": reading.cgroup_avail_bytes if reading else None,
+        "cgroup_limit_bytes": reading.cgroup_limit_bytes if reading else None,
+    }
 
 
 def status(
-    *,
-    directory: str | Path | None = None,
-    now: datetime | None = None,
-    mono_fn: Callable[[], float] | None = None,
-    mem_fn: MemoryReader | None = None,
-    identity_fn: IdentityFn = process_identity,
-    boot_fn: Callable[[], HostBoot] = host_boot_identity,
-    mutex_fn: Callable | None = None,
-    config: SlotConfig | None = None,
+    *, directory: str | Path | None = None, now: datetime | None = None,
+    mono_fn: MonoFn | None = None, mem_fn: MemoryReader | None = None,
+    identity_fn: IdentityFn = process_identity, boot_fn: BootFn = host_boot_identity,
+    mutex_fn: Callable | None = None, config: SlotConfig | None = None,
 ) -> dict:
-    """Return a consistent snapshot of seats, waiters, drain state, and memory."""
+    """Return a consistent mutex-scoped snapshot of seats, waiters, drain state, and memory."""
     folder = resolve_dir(directory)
     lock_fn = mutex_fn or file_mutex
     ensure_supported_platform()
 
-    def _collect() -> tuple[datetime, SlotConfig, str | None, list[dict], list[dict], str | None, int, str, dict]:
-        boot, boot_err = _safe_boot(boot_fn)
-        if boot_err is not None:
-            raise UnsupportedPlatformError(boot_err)
-        when = _now(now)
-        mono_now = _mono(now, mono_fn)
-        cfg, cfg_err = load_config(folder, config)
-        views = _seat_views(
-            folder,
-            when,
-            identity_fn,
-            boot,
-            cfg.lock_ttl_minutes,
-            launch_timeout_minutes=cfg.launch_timeout_minutes,
-            mono_now=mono_now,
-        )
-        waiters, _next_seq, waiters_warn = _load_waiters(folder, when, mono_now, boot, cfg.waiter_ttl_minutes)
-        max_val, max_why = read_max(folder, default_max=cfg.max_seats)
-        drain_info = read_drain(folder)
-        return when, cfg, cfg_err, views, _sorted_waiters(waiters), waiters_warn, max_val, max_why, drain_info
-
-    # Read under the mutex for a single consistent snapshot across seats, waiters, max, and drain.
     # Never fall back to an unlocked read that could report a false "drained" or "free" result.
+    lock_exc: Exception | None = None
     try:
         with lock_fn(folder / MUTEX_NAME, timeout=min(2.0, MUTEX_TIMEOUT_SECONDS)):
-            when, cfg, cfg_err, views, waiting, waiters_warn, max_val, max_why, drain_info = _collect()
+            boot, when, mono_now = boot_fn(), _now(now), _mono(now, mono_fn)
+            cfg, cfg_err = load_config(folder, config)
+            views = _seat_views(folder, when, cfg, identity_fn, boot, mono_now)
+            waiters, _next_seq, waiters_warn = _load_waiters(
+                folder, when, mono_now, boot, cfg.waiter_ttl_minutes
+            )
+            waiting = sorted(waiters.values(), key=_waiter_sort_key)
+            max_val, max_why = read_max(folder, default_max=cfg.max_seats)
+            drain_info = read_drain(folder)
     except (TimeoutError, OSError) as exc:
-        reading, mem_err = read_memory_diagnostic(mem_fn)
-        free_gb = round(reading.avail_bytes / GIB, 2) if reading else None
-        total_gb = round(reading.total_bytes / GIB, 2) if reading else None
-        commit_free_gb = (
-            round(reading.commit_avail_bytes / GIB, 2)
-            if reading and reading.commit_avail_bytes is not None
-            else None
-        )
-        commit_total_gb = (
-            round(reading.commit_total_bytes / GIB, 2)
-            if reading and reading.commit_total_bytes is not None
-            else None
-        )
-        exit_code = EXIT_WAIT_BUSY if isinstance(exc, TimeoutError) else EXIT_CANNOT_CHECK
-        warn = f"Could not lock slot state ({exc}); seat and drain status are unknown."
-        unknown_warnings = [warn]
-        if mem_err:
-            unknown_warnings.append(mem_err)
-        return {
-            "state": "unknown",
-            "why": warn,
-            "snapshot_consistent": False,
-            "exit_code": exit_code,
-            "waiters": [],
-            "holder": None,
-            "age_minutes": None,
-            "free_gb": free_gb,
-            "total_gb": total_gb,
-            "free_bytes": reading.avail_bytes if reading else None,
-            "total_bytes": reading.total_bytes if reading else None,
-            "commit_free_gb": commit_free_gb,
-            "commit_total_gb": commit_total_gb,
-            "commit_free_bytes": reading.commit_avail_bytes if reading else None,
-            "commit_total_bytes": reading.commit_total_bytes if reading else None,
-            "cgroup_free_bytes": reading.cgroup_avail_bytes if reading else None,
-            "cgroup_limit_bytes": reading.cgroup_limit_bytes if reading else None,
-            "seats": [],
-            "seats_in_use": None,
-            "max_holders": None,
-            "max_why": "unknown (slot mutex unavailable)",
-            "max_file": str(folder / MAX_NAME),
-            "first_seat_min_free_gb": None,
-            "second_seat_min_free_gb": None,
-            "draining": None,
-            "drain_reason": "",
-            "drain_since": None,
-            "drained": None,
-            "drain_state": "unknown",
-            "waiters_corrupt": None,
-            "config_error": None,
-            "memory_error": mem_err or (MSG_NO_MEMORY_READING if reading is None else None),
-            "admissions_blocked": None,
-            "warnings": unknown_warnings,
-        }
+        lock_exc = exc
 
     reading, mem_err = read_memory_diagnostic(mem_fn)
-    primary = (
-        next((v for v in views if v["state"] == "corrupt"), None)
-        or next((v for v in views if v["state"] == "held"), None)
-        or next((v for v in views if v["state"] == "stale"), None)
-        or views[0]
-    )
+    memory_error = mem_err or (MSG_NO_MEMORY_READING if reading is None else None)
+    mem_fields = _memory_fields(reading)
+    if lock_exc is not None:
+        warn = f"Could not lock slot state ({lock_exc}); seat and drain status are unknown."
+        exit_code = EXIT_WAIT_BUSY if isinstance(lock_exc, TimeoutError) else EXIT_CANNOT_CHECK
+        return {
+            "state": "unknown", "why": warn, "snapshot_consistent": False,
+            "exit_code": exit_code, "waiters": [], "holder": None, "age_minutes": None,
+            **mem_fields,
+            "seats": [], "seats_in_use": None, "max_holders": None,
+            "max_why": "unknown (slot mutex unavailable)", "max_file": str(folder / MAX_NAME),
+            "first_seat_min_free_gb": None, "second_seat_min_free_gb": None,
+            "draining": None, "drain_reason": "", "drain_since": None, "drained": None,
+            "drain_state": "unknown", "waiters_corrupt": None, "config_error": None,
+            "memory_error": memory_error, "admissions_blocked": None,
+            "warnings": [warn, *([mem_err] if mem_err else [])],
+        }
+
+    primary = min(views, key=lambda view: ("corrupt", "held", "stale", "free").index(view["state"]))
     record = primary["record"]
     max_holders = min(max_val, MAX_SEATS)
-    seats_in_use = sum(1 for v in views if v["state"] == "held")
-    has_corrupt = any(v["state"] == "corrupt" for v in views)
+    seats_in_use = sum(1 for view in views if view["state"] == "held")
+    has_corrupt = any(view["state"] == "corrupt" for view in views)
     draining = drain_info["active"] or max_holders == 0
-    drain_reason = drain_info["reason"] or (max_why if max_holders == 0 else "")
     drained = draining and seats_in_use == 0 and not has_corrupt and not drain_info["corrupt"]
-    drain_state = "drained" if drained else ("draining" if draining else "open")
 
-    warnings: list[str] = []
-    if cfg_err:
-        warnings.append(cfg_err)
+    warnings: list[str] = [cfg_err] if cfg_err else []
     if drain_info["corrupt"]:
         warnings.append(f"Drain file {DRAIN_NAME}: {drain_info['reason']}")
     if waiters_warn:
         repair_cmd = format_cli_command("repair-queue", folder=folder)
         warnings.append(
-            f"{waiters_warn} Admissions are blocked; run `{repair_cmd}` to back up {folder / WAITERS_NAME} "
-            "and reset to an empty queue (clears prior FIFO order)."
+            f"{waiters_warn} Admissions are blocked; run `{repair_cmd}` to back up "
+            f"{folder / WAITERS_NAME} and reset to an empty queue (clears prior FIFO order)."
         )
-    memory_error = mem_err or (MSG_NO_MEMORY_READING if reading is None else None)
     if memory_error:
         warnings.append(memory_error)
-    for v in views:
-        if v["warning"]:
-            warnings.append(f"Seat {v['seat']}: {v['warning']}")
-        if v["state"] == "corrupt":
-            warnings.append(f"Seat {v['seat']}: {v['why']}")
-
-    free_gb = round(reading.avail_bytes / GIB, 2) if reading else None
-    total_gb = round(reading.total_bytes / GIB, 2) if reading else None
-    commit_free_gb = (
-        round(reading.commit_avail_bytes / GIB, 2)
-        if reading and reading.commit_avail_bytes is not None
-        else None
-    )
-    commit_total_gb = (
-        round(reading.commit_total_bytes / GIB, 2)
-        if reading and reading.commit_total_bytes is not None
-        else None
-    )
+    for view in views:
+        if view["warning"]:
+            warnings.append(f"Seat {view['seat']}: {view['warning']}")
+        if view["state"] == "corrupt":
+            warnings.append(f"Seat {view['seat']}: {view['why']}")
 
     return {
-        "state": primary["state"],
-        "why": primary["why"],
-        "snapshot_consistent": True,
-        "exit_code": EXIT_OK,
-        "waiters": waiting,
+        "state": primary["state"], "why": primary["why"],
+        "snapshot_consistent": True, "exit_code": EXIT_OK, "waiters": waiting,
         "holder": record if isinstance(record, dict) else None,
         "age_minutes": _age_minutes(record, when),
-        "free_gb": free_gb,
-        "total_gb": total_gb,
-        "free_bytes": reading.avail_bytes if reading else None,
-        "total_bytes": reading.total_bytes if reading else None,
-        "commit_free_gb": commit_free_gb,
-        "commit_total_gb": commit_total_gb,
-        "commit_free_bytes": reading.commit_avail_bytes if reading else None,
-        "commit_total_bytes": reading.commit_total_bytes if reading else None,
-        "cgroup_free_bytes": reading.cgroup_avail_bytes if reading else None,
-        "cgroup_limit_bytes": reading.cgroup_limit_bytes if reading else None,
+        **mem_fields,
         "seats": [
             {
-                "seat": v["seat"],
-                "state": v["state"],
-                "why": v["why"],
-                "warning": v["warning"],
-                "holder": v["record"] if isinstance(v["record"], dict) else None,
-                "age_minutes": _age_minutes(v["record"], when),
+                "seat": view["seat"], "state": view["state"], "why": view["why"],
+                "warning": view["warning"],
+                "holder": view["record"] if isinstance(view["record"], dict) else None,
+                "age_minutes": _age_minutes(view["record"], when),
             }
-            for v in views
+            for view in views
         ],
-        "seats_in_use": seats_in_use,
-        "max_holders": max_holders,
-        "max_why": max_why,
+        "seats_in_use": seats_in_use, "max_holders": max_holders, "max_why": max_why,
         "max_file": str(folder / MAX_NAME),
         "first_seat_min_free_gb": round(cfg.first_seat_min_free_bytes / GIB, 2),
         "second_seat_min_free_gb": round(cfg.second_seat_min_free_bytes / GIB, 2),
         "draining": draining,
-        "drain_reason": drain_reason,
-        "drain_since": drain_info["since"],
-        "drained": drained,
-        "drain_state": drain_state,
-        "waiters_corrupt": bool(waiters_warn),
-        "config_error": bool(cfg_err),
+        "drain_reason": drain_info["reason"] or (max_why if max_holders == 0 else ""),
+        "drain_since": drain_info["since"], "drained": drained,
+        "drain_state": "drained" if drained else ("draining" if draining else "open"),
+        "waiters_corrupt": bool(waiters_warn), "config_error": bool(cfg_err),
         "memory_error": memory_error,
-        "admissions_blocked": bool(cfg_err or has_corrupt or waiters_warn or draining or reading is None),
+        "admissions_blocked": bool(
+            cfg_err or has_corrupt or waiters_warn or draining or reading is None
+        ),
         "warnings": warnings,
     }
